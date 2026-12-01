@@ -7,7 +7,6 @@ and moved to the output folder.
 from __future__ import annotations
 
 import csv
-import datetime
 import json
 import os
 import stat
@@ -21,21 +20,9 @@ import accore_launch  # noqa: E402
 import fontfix  # noqa: E402
 import layerclass  # noqa: E402
 from common import log_error  # noqa: E402
-from convert_single import copy_hashed, publish_dxf, safe_tmpdir, sha256  # noqa: E402
-
-
-def _stamp():
-    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _copy_bytes(src, dest):
-    """Copy the source and return its SHA-256."""
-    return copy_hashed(src, dest)
-
-
-def _log_line(handle, message):
-    handle.write(f"{_stamp()}  {message}\n")
-    handle.flush()
+from batch_common import log_line as _log_line, publish_dwg as _publish  # noqa: E402
+from convert_single import copy_hashed as _copy_bytes  # noqa: E402
+from convert_single import safe_tmpdir, sha256  # noqa: E402
 
 
 def _empty_summary():
@@ -123,29 +110,6 @@ def _check_source(job):
             rec["error"] = ((rec.get("error") or "") + " 來源 DWG 的內容在處理中被改變").strip()
     except OSError as exc:
         rec["error"] = ((rec.get("error") or "") + f" 無法再讀取來源：{exc}").strip()
-
-
-def _publish(job):
-    produced = job["produced"]
-    if not produced.exists() or produced.stat().st_size < 6 or not fontfix.is_dwg_file(produced):
-        time.sleep(0.3)
-    if not produced.exists() or produced.stat().st_size < 6:
-        return False, "沒有產生 DWG"
-    if not fontfix.is_dwg_file(produced):
-        return False, "輸出不是 DWG（檔頭不是 ACxxxx）"
-    job["dest"].parent.mkdir(parents=True, exist_ok=True)
-    last = "輸出檔案仍被 AutoCAD 鎖定"
-    for _ in range(40):
-        try:
-            publish_dxf(produced, job["dest"])
-            break
-        except PermissionError:
-            time.sleep(0.25)
-    else:
-        return False, last
-    if not fontfix.is_dwg_file(job["dest"]):
-        return False, "搬移後的檔案不是 DWG"
-    return True, ""
 
 
 def _per_file_csv(logs, src, src_root):

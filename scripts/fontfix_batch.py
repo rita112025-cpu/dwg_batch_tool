@@ -15,7 +15,6 @@ kills only that process, and the rest of the batch continues in a new process.
 from __future__ import annotations
 
 import csv
-import datetime
 import json
 import os
 import stat
@@ -30,23 +29,11 @@ import accore_launch  # noqa: E402
 import fontfix  # noqa: E402
 import parallel  # noqa: E402
 from common import log_error  # noqa: E402
-from convert_single import copy_hashed, publish_dxf, safe_tmpdir, sha256  # noqa: E402
+from batch_common import log_line as _log_line  # noqa: E402
+from convert_single import copy_hashed as _copy_bytes  # noqa: E402
+from convert_single import publish_dxf, safe_tmpdir, sha256  # noqa: E402
 
 VERSION_LABELS = dict(fontfix.DWG_SAVE_VERSIONS)
-
-
-def _stamp():
-    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _copy_bytes(src, dest):
-    """Copy the source and return its SHA-256. Does not open the source for write."""
-    return copy_hashed(src, dest)
-
-
-def _log_line(handle, message):
-    handle.write(f"{_stamp()}  {message}\n")
-    handle.flush()
 
 
 def _empty_summary():
