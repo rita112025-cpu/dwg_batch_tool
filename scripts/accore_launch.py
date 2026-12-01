@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fontfix  # noqa: E402
+import parallel  # noqa: E402
 from common import decode_console  # noqa: E402
 from convert_batch import (  # noqa: E402
     DONE_RE,
@@ -153,3 +154,44 @@ def run_launch(jobs, accore, lisp_path, script_text, timeout, stop_event, on_fil
     finally:
         if proc.poll() is None:
             _terminate(proc)
+
+
+def launch_all(jobs, accore, lisp_path, script_of, timeout, stop_event, logs, prefix, on_file_start,
+               workers=1):
+    """Run ``jobs``, restarting after a stalled file. Returns True when stopped.
+
+    ``script_of(chunk)`` builds the script text for the jobs still to run, ``prefix``
+    names the script and log files (see ``run_launch``). ``workers`` > 1 splits the
+    jobs over that many accoreconsole processes.
+    """
+    groups = parallel.split(jobs, workers)
+    if len(groups) > 1:
+        return any(parallel.run_groups(groups, lambda group: launch_all(
+            group, accore, lisp_path, script_of, timeout, stop_event, logs, prefix, on_file_start,
+        )))
+    pos = 0
+    stopped = False
+    while pos < len(jobs):
+        if stop_event is not None and stop_event.is_set():
+            stopped = True
+            if pos < len(jobs):
+                jobs[pos]["stopped_here"] = True
+            break
+        chunk = jobs[pos:]
+        for offset, job in enumerate(chunk):
+            job["chunk_index"] = offset
+        consumed, halt, fail_msg, stdout = run_launch(
+            chunk, accore, lisp_path, script_of(chunk), timeout, stop_event, on_file_start, logs, prefix
+        )
+        for job in chunk[:consumed]:
+            job["stdout_ready"] = stdout
+        pos += consumed
+        if halt:
+            stopped = True
+            if pos < len(jobs):
+                jobs[pos]["stopped_here"] = True
+            break
+        if consumed < len(chunk) and fail_msg:
+            chunk[consumed]["launch_error"] = fail_msg
+            pos += 1
+    return stopped

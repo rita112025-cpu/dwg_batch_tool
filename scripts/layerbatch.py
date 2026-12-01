@@ -20,7 +20,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import accore_launch  # noqa: E402
 import fontfix  # noqa: E402
 import layerclass  # noqa: E402
-import parallel  # noqa: E402
 from common import log_error  # noqa: E402
 from convert_single import copy_hashed, publish_dxf, safe_tmpdir, sha256  # noqa: E402
 
@@ -56,44 +55,6 @@ def _empty_summary():
         "elapsed": 0.0,
         "results": [],
     }
-
-
-def _launch_all(jobs, accore, lisp_path, script_text_of, timeout, stop_event, logs, on_file_start,
-                workers=1):
-    """Run ``jobs``, restarting after a stalled file. Returns True when stopped.
-
-    ``workers`` > 1 splits the jobs over that many accoreconsole processes.
-    """
-    groups = parallel.split(jobs, workers)
-    if len(groups) > 1:
-        return any(parallel.run_groups(groups, lambda group: _launch_all(
-            group, accore, lisp_path, script_text_of, timeout, stop_event, logs, on_file_start,
-        )))
-    pos = 0
-    stopped = False
-    while pos < len(jobs):
-        if stop_event is not None and stop_event.is_set():
-            stopped = True
-            if pos < len(jobs):
-                jobs[pos]["stopped_here"] = True
-            break
-        chunk = jobs[pos:]
-        consumed, halt, fail_msg, stdout = accore_launch.run_launch(
-            chunk, accore, lisp_path, script_text_of(chunk), timeout, stop_event, on_file_start, logs,
-            "layerclass",
-        )
-        for job in chunk[:consumed]:
-            job["stdout_ready"] = stdout
-        pos += consumed
-        if halt:
-            stopped = True
-            if pos < len(jobs):
-                jobs[pos]["stopped_here"] = True
-            break
-        if consumed < len(chunk) and fail_msg:
-            chunk[consumed]["launch_error"] = fail_msg
-            pos += 1
-    return stopped
 
 
 def _blank_rec(src, dest):
@@ -365,10 +326,10 @@ def run(
                 keep_appearance=keep_appearance,
                 dry_run=dry_run,
             )))
-            stopped = _launch_all(
+            stopped = accore_launch.launch_all(
                 todo, accore, lisp_path,
                 lambda chunk: layerclass.build_script(chunk, lisp_path, dry_run),
-                timeout, stop_event, logs,
+                timeout, stop_event, logs, "layerclass",
                 lambda job: progress(min(summary["dwg"], done + 1), summary["dwg"], str(job["src"])),
                 workers=workers,
             )
