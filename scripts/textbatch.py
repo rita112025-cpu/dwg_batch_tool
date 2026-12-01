@@ -8,46 +8,24 @@ folder.
 from __future__ import annotations
 
 import csv
-import datetime
 import json
 import os
 import re
 import shutil
 import stat
-import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import accore_launch  # noqa: E402
 import dwgtext  # noqa: E402
 import fontfix  # noqa: E402
-import parallel  # noqa: E402
-from common import decode_console, log_error  # noqa: E402
-from convert_batch import (  # noqa: E402
-    DONE_RE,
-    OPEN_RE,
-    _Reader,
-    _decode,
-    _has_blocking_messagebox,
-    blocking_failure_message,
-)
-from convert_single import _terminate, copy_hashed, publish_dxf, safe_tmpdir, sha256  # noqa: E402
-
-
-def _stamp():
-    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-
-def _copy_bytes(src, dest):
-    """Copy the source and return its SHA-256."""
-    return copy_hashed(src, dest)
-
-
-def _log_line(handle, message):
-    handle.write(f"{_stamp()}  {message}\n")
-    handle.flush()
+from common import log_error  # noqa: E402
+from batch_common import log_line as _log_line, publish_dwg as _publish  # noqa: E402
+from convert_single import copy_hashed as _copy_bytes  # noqa: E402
+from convert_single import safe_tmpdir, sha256  # noqa: E402
 
 
 def _empty_summary():
@@ -68,126 +46,9 @@ def _empty_summary():
     }
 
 
-def _run_launch(jobs, accore, lisp_path, script_text, timeout, stop_event, on_file_start, logs, prefix):
-    """Run one accoreconsole. Returns ``(consumed, stopped, fail_msg, stdout)``."""
-    tag = uuid.uuid4().hex[:8]
-    scr = lisp_path.parent / f"{prefix}_{tag}.scr"
-    scr.write_bytes(fontfix.script_bytes(script_text))
-    command = [str(accore), "/s", str(scr), "/l", "en-US"]
-    if str(accore).lower().endswith(".py"):
-        command.insert(0, sys.executable)
-    proc = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        shell=False,
-    )
-    reader, err_reader = _Reader(proc.stdout), _Reader(proc.stderr)
-    reader.start()
-    err_reader.start()
-    consumed, opened, opened_at = 0, {}, {}
-    last_progress = time.time()
-    fail_msg, stopped = "", False
-    scan_from = 0
-    seen_chars = 0
-    try:
-        while consumed < len(jobs):
-            time.sleep(0.2)
-            text = _decode(reader.buf)
-            if len(text) != seen_chars:
-                last_progress = time.time()
-                seen_chars = len(text)
-            for match in OPEN_RE.finditer(text):
-                index = int(match.group(1))
-                if index not in opened and index < len(jobs):
-                    opened[index] = match.group(2)
-                    opened_at[index] = time.time()
-                    last_progress = time.time()
-                    on_file_start(jobs[index])
-            for match in DONE_RE.finditer(text):
-                index = int(match.group(1))
-                if index == consumed and index < len(jobs):
-                    jobs[index]["opened_name"] = opened.get(index, "")
-                    jobs[index]["console"] = text[scan_from:match.end()]
-                    jobs[index]["elapsed"] = time.time() - opened_at.get(index, last_progress)
-                    consumed += 1
-                    last_progress = time.time()
-                    scan_from = match.end()
-            if consumed >= len(jobs):
-                break
-            if stop_event is not None and stop_event.is_set():
-                stopped = True
-                break
-            if _has_blocking_messagebox(text[scan_from:]):
-                fail_msg = blocking_failure_message(text[scan_from:])
-                break
-            if proc.poll() is not None:
-                time.sleep(0.3)
-                if len(_decode(reader.buf)) == len(text):
-                    fail_msg = f"accoreconsole 提前結束（rc={proc.returncode}）"
-                    break
-            elif time.time() - last_progress > timeout:
-                fail_msg = f"超過 {timeout} 秒沒有進度"
-                break
-        if consumed >= len(jobs) and not stopped:
-            try:
-                proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                _terminate(proc)
-        else:
-            _terminate(proc)
-        reader.join(timeout=5)
-        err_reader.join(timeout=5)
-        stdout = decode_console(bytes(reader.buf))
-        (logs / f"{prefix}_batch_{tag}.stdout.log").write_text(stdout, encoding="utf-8")
-        (logs / f"{prefix}_batch_{tag}.stderr.log").write_text(
-            decode_console(bytes(err_reader.buf)), encoding="utf-8"
-        )
-        scr.unlink(missing_ok=True)
-        return consumed, stopped, fail_msg, stdout
-    finally:
-        if proc.poll() is None:
-            _terminate(proc)
-
-
-def _launch_all(jobs, accore, lisp_path, script_of, timeout, stop_event, logs, prefix, on_file_start,
-                workers=1):
-    """Run ``jobs``, restarting after a stalled file. Returns True when stopped.
-
-    ``workers`` > 1 splits the jobs over that many accoreconsole processes.
-    """
-    groups = parallel.split(jobs, workers)
-    if len(groups) > 1:
-        return any(parallel.run_groups(groups, lambda group: _launch_all(
-            group, accore, lisp_path, script_of, timeout, stop_event, logs, prefix, on_file_start,
-        )))
-    pos = 0
-    stopped = False
-    while pos < len(jobs):
-        if stop_event is not None and stop_event.is_set():
-            stopped = True
-            if pos < len(jobs):
-                jobs[pos]["stopped_here"] = True
-            break
-        chunk = jobs[pos:]
-        for offset, job in enumerate(chunk):
-            job["chunk_index"] = offset
-        consumed, halt, fail_msg, stdout = _run_launch(
-            chunk, accore, lisp_path, script_of(chunk), timeout, stop_event, on_file_start, logs, prefix
-        )
-        for job in chunk[:consumed]:
-            job["stdout_ready"] = stdout
-        pos += consumed
-        if halt:
-            stopped = True
-            if pos < len(jobs):
-                jobs[pos]["stopped_here"] = True
-            break
-        if consumed < len(chunk) and fail_msg:
-            chunk[consumed]["launch_error"] = fail_msg
-            pos += 1
-    return stopped
+# Shared launcher. Kept under this name because proxybatch and titleblock_batch call
+# textbatch._launch_all (and tests replace it there).
+_launch_all = accore_launch.launch_all
 
 
 def _blank_rec(src, dest):
@@ -345,29 +206,6 @@ def _plan_changes(rows, find, repl, mode, case_sensitive, color):
             "color": color,
         })
     return changes, notes
-
-
-def _publish(job):
-    produced = job["produced"]
-    if not produced.exists() or produced.stat().st_size < 6 or not fontfix.is_dwg_file(produced):
-        time.sleep(0.3)
-    if not produced.exists() or produced.stat().st_size < 6:
-        return False, "沒有產生 DWG"
-    if not fontfix.is_dwg_file(produced):
-        return False, "輸出不是 DWG（檔頭不是 ACxxxx）"
-    job["dest"].parent.mkdir(parents=True, exist_ok=True)
-    last = "輸出檔案仍被 AutoCAD 鎖定"
-    for _ in range(40):
-        try:
-            publish_dxf(produced, job["dest"])
-            break
-        except PermissionError:
-            time.sleep(0.25)
-    else:
-        return False, last
-    if not fontfix.is_dwg_file(job["dest"]):
-        return False, "搬移後的檔案不是 DWG"
-    return True, ""
 
 
 def _copy_unchanged(job):

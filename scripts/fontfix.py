@@ -636,15 +636,10 @@ def script_bytes(text):
     return encoded
 
 
-def build_script(jobs, lisp_path):
-    """One ASCII script: load the LISP, then OPEN → fix → QSAVE or SAVEAS per drawing.
-
-    Marker strings are split so a script echo cannot be mistaken for progress.
-    ``jobs`` items need ``spath`` (forward-slash temp DWG) and, when a version
-    keyword is set, ``save_version`` plus ``save_path``.
-    """
+def script_preamble(lisp_path):
+    """Opening script lines: quiet the dialogs, then load ``lisp_path``."""
     lisp_path = str(lisp_path).replace("\\", "/")
-    lines = [
+    return [
         "FILEDIA",
         "0",
         "CMDDIA",
@@ -657,6 +652,16 @@ def build_script(jobs, lisp_path):
         "0",
         f'(load "{lisp_path}")',
     ]
+
+
+def build_script(jobs, lisp_path):
+    """One ASCII script: load the LISP, then OPEN → fix → QSAVE or SAVEAS per drawing.
+
+    Marker strings are split so a script echo cannot be mistaken for progress.
+    ``jobs`` items need ``spath`` (forward-slash temp DWG) and, when a version
+    keyword is set, ``save_version`` plus ``save_path``.
+    """
+    lines = script_preamble(lisp_path)
     for i, job in enumerate(jobs):
         lines.append("_.OPEN")
         lines.append(f'"{job["spath"]}"')
@@ -687,21 +692,46 @@ def build_script(jobs, lisp_path):
     return text
 
 
+def marker_rest(line, keyword):
+    """Payload after ``keyword`` when ``line`` is that marker, else None."""
+    if not line.startswith(keyword):
+        return None
+    rest = line[len(keyword):]
+    if rest == "" or rest[0] in " \t|" or rest.startswith(MARKER_SEP):
+        return rest
+    return None
+
+
+def unescape_field(text):
+    """Undo the LISP-side escaping of one marker field."""
+    out = []
+    i = 0
+    s = text or ""
+    while i < len(s):
+        if s.startswith("|\\=|", i):
+            out.append(MARKER_SEP)
+            i += 4
+            continue
+        if s[i] == "\\" and i + 1 < len(s):
+            nxt = s[i + 1]
+            mapped = {"\\": "\\", "n": "\n", "r": "\r", "t": "\t"}.get(nxt)
+            if mapped is not None:
+                out.append(mapped)
+                i += 2
+                continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
 def _marker_rests(text, keyword):
     """Payloads of lines that start with ``keyword``.
 
     The script echoes ``FONTFIX_`` and ``ERROR`` as two strings, so a command
     echo never starts with the full keyword.
     """
-    rests = []
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line.startswith(keyword):
-            continue
-        rest = line[len(keyword):]
-        if rest == "" or rest[0] in " \t|" or rest.startswith(MARKER_SEP):
-            rests.append(rest)
-    return rests
+    rests = (marker_rest(raw.strip(), keyword) for raw in (text or "").splitlines())
+    return [rest for rest in rests if rest is not None]
 
 
 def _split_fields(rest, count, *, single=False):

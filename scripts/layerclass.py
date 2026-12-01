@@ -15,6 +15,9 @@ import re
 import fontfix
 
 MARKER_SEP = fontfix.MARKER_SEP
+unescape_field = fontfix.unescape_field
+_marker_rest = fontfix.marker_rest
+_preamble = fontfix.script_preamble
 
 # Characters AutoCAD rejects in a layer name, including the backtick.
 _ILLEGAL = set('<>/\\":;?*|,=`')
@@ -236,27 +239,6 @@ def escape_field(text):
     return "".join(out)
 
 
-def unescape_field(text):
-    out = []
-    i = 0
-    s = text or ""
-    while i < len(s):
-        if s.startswith("|\\=|", i):
-            out.append(MARKER_SEP)
-            i += 4
-            continue
-        if s[i] == "\\" and i + 1 < len(s):
-            nxt = s[i + 1]
-            mapped = {"\\": "\\", "n": "\n", "r": "\r", "t": "\t"}.get(nxt)
-            if mapped is not None:
-                out.append(mapped)
-                i += 2
-                continue
-        out.append(s[i])
-        i += 1
-    return "".join(out)
-
-
 def lisp_escape(text):
     out = []
     for ch in "" if text is None else str(text):
@@ -277,15 +259,6 @@ def lisp_escape(text):
 
 def lisp_str(text):
     return '"' + lisp_escape(text) + '"'
-
-
-def _marker_rest(line, keyword):
-    if not line.startswith(keyword):
-        return None
-    rest = line[len(keyword):]
-    if rest == "" or rest[0] in " \t|" or rest.startswith(MARKER_SEP):
-        return rest
-    return None
 
 
 def _split_fields(rest, count):
@@ -771,23 +744,6 @@ def build_lisp(settings, *, include_paper=False, include_blocks=False, unlock_lo
     if not fontfix._lisp_parens_balanced(text):
         raise RuntimeError("generated layer LISP has unbalanced parentheses")
     return text
-
-
-def _preamble(lisp_path):
-    lisp_path = str(lisp_path).replace("\\", "/")
-    return [
-        "FILEDIA",
-        "0",
-        "CMDDIA",
-        "0",
-        "EXPERT",
-        "5",
-        "FONTALT",
-        "txt.shx",
-        "SECURELOAD",
-        "0",
-        f'(load "{lisp_path}")',
-    ]
 
 
 def build_script(jobs, lisp_path, dry_run=False):
