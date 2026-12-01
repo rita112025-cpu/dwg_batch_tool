@@ -7,7 +7,6 @@ MessageBox, an early exit, a stall longer than ``timeout`` or ``stop_event``.
 """
 from __future__ import annotations
 
-import codecs
 import subprocess
 import sys
 import time
@@ -21,47 +20,13 @@ from common import decode_console  # noqa: E402
 from convert_batch import (  # noqa: E402
     DONE_RE,
     OPEN_RE,
+    ConsoleText,
     _Reader,
     _has_blocking_messagebox,
     blocking_failure_message,
+    marker_scan_start,
 )
 from convert_single import _terminate  # noqa: E402
-
-
-class ConsoleText:
-    """accoreconsole stdout (UTF-16-LE) decoded incrementally.
-
-    ``feed()`` decodes only the bytes added since the previous call, so polling a long
-    batch costs time proportional to the new output instead of the whole buffer. An
-    incremental decoder keeps an odd trailing byte or half a surrogate pair for the next
-    call instead of turning it into U+FFFD.
-    """
-
-    def __init__(self):
-        self.text = ""
-        self.byte_count = 0
-        self._decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
-
-    def feed(self, buf):
-        """Decode new bytes of ``buf`` (the whole reader buffer). Returns True if any arrived."""
-        end = len(buf)
-        if end == self.byte_count:
-            return False
-        chunk = bytes(buf[self.byte_count:end])
-        self.byte_count = end
-        self.text += self._decoder.decode(chunk)
-        return True
-
-
-def marker_scan_start(text, previous_start):
-    """Where the next marker scan may begin without missing a marker cut by a read.
-
-    OPEN/DONE markers never contain a line break, so a marker that was still incomplete
-    can only start after the last line break. Markers found again are ignored by the
-    callers (already opened / already consumed).
-    """
-    newline = text.rfind("\n", previous_start)
-    return previous_start if newline < 0 else newline + 1
 
 
 def run_launch(jobs, accore, lisp_path, script_text, timeout, stop_event, on_file_start, logs, prefix):

@@ -74,3 +74,34 @@ def test_run_launch_finds_markers_split_across_reads(tmp_path):
     assert "DWGBATCH_DONE_1_" in stdout
     assert len(list(logs.glob("unit_batch_*.stdout.log"))) == 1
     assert not list(lisp.parent.glob("unit_*.scr"))
+
+
+def test_convert_batch_finds_markers_split_across_reads(tmp_path, monkeypatch):
+    import subprocess
+    import convert_batch
+
+    fake = tmp_path / "fake_accore.py"
+    fake.write_text(FAKE, encoding="utf-8")
+    real_popen = subprocess.Popen
+    # convert_batch always launches accoreconsole.exe directly; run the fake through Python instead.
+    monkeypatch.setattr(convert_batch.subprocess, "Popen",
+                        lambda command, **kwargs: real_popen([sys.executable, *command], **kwargs))
+    jobs = []
+    for name in ("a", "b"):
+        dwg = tmp_path / f"{name}.dwg"
+        dwg.write_bytes(name.encode())
+        jobs.append({"dwg": dwg, "spath": str(dwg), "tmp": str(tmp_path / f"{name}.dxf")})
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    started, finished = [], []
+
+    consumed, stopped, fail_msg, _rc = convert_batch._run_launch(
+        jobs, fake, {}, 30, None, lambda job: started.append(job["spath"]),
+        lambda job, opened, _elapsed: finished.append((job["spath"], opened)), tmp_path, logs, tmp_path,
+    )
+
+    assert (consumed, stopped, fail_msg) == (2, False, "")
+    assert finished == [(jobs[0]["spath"], "圖面A.dwg"), (jobs[1]["spath"], "B 圖.dwg")]
+    assert started == [jobs[1]["spath"]]          # on_start fires for the next file after each DONE
+    assert all(job["sha_before"] for job in jobs)
+    assert len(list(logs.glob("batch_*.stdout.log"))) == 1

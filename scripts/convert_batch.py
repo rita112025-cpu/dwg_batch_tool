@@ -10,6 +10,7 @@ Mechanism (all verified on AutoCAD 2027 accoreconsole):
   * a wrong document being saved (OPEN failed silently) is caught by comparing DWGNAME
   * ``workers`` > 1 splits the files over that many accoreconsole processes running at once
 """
+import codecs
 import os
 import re
 import shutil
@@ -87,9 +88,40 @@ def blocking_failure_message(text):
     return f"AutoCAD 顯示錯誤對話框後停止{quoted}（圖檔可能損壞或無法開啟；請在 AutoCAD 用 RECOVER 試修，或重新取得原檔）"
 
 
-def _decode(buf):
-    data = bytes(buf)
-    return data[: len(data) // 2 * 2].decode("utf-16-le", errors="replace")
+class ConsoleText:
+    """accoreconsole stdout (UTF-16-LE) decoded incrementally.
+
+    ``feed()`` decodes only the bytes added since the previous call, so polling a long
+    batch costs time proportional to the new output instead of the whole buffer. An
+    incremental decoder keeps an odd trailing byte or half a surrogate pair for the next
+    call instead of turning it into U+FFFD.
+    """
+
+    def __init__(self):
+        self.text = ""
+        self.byte_count = 0
+        self._decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
+
+    def feed(self, buf):
+        """Decode new bytes of ``buf`` (the whole reader buffer). Returns True if any arrived."""
+        end = len(buf)
+        if end == self.byte_count:
+            return False
+        chunk = bytes(buf[self.byte_count:end])
+        self.byte_count = end
+        self.text += self._decoder.decode(chunk)
+        return True
+
+
+def marker_scan_start(text, previous_start):
+    """Where the next marker scan may begin without missing a marker cut by a read.
+
+    OPEN/DONE markers never contain a line break, so a marker that was still incomplete
+    can only start after the last line break. Markers found again are ignored by the
+    callers (already opened / already consumed).
+    """
+    newline = text.rfind("\n", previous_start)
+    return previous_start if newline < 0 else newline + 1
 
 
 class _Reader(threading.Thread):
@@ -129,19 +161,22 @@ def _run_launch(jobs, accore, cfg, timeout, stop_event, on_start, finalize, tmpd
     last_progress = time.time()
     fail_msg, stopped = "", False
     scan_from = 0
+    marker_from = 0
+    console = ConsoleText()
 
     try:
         while consumed < len(jobs):
             time.sleep(0.2)
-            text = _decode(rd.buf)
-            for m in OPEN_RE.finditer(text):
+            console.feed(rd.buf)
+            text = console.text
+            for m in OPEN_RE.finditer(text, marker_from):
                 i = int(m.group(1))
                 if i not in opened:
                     opened[i] = m.group(2)
                     opened_at[i] = time.time()
                     jobs[i]["sha_before"] = jobs[i].get("sha_before") or sha256(jobs[i]["dwg"])
                     last_progress = time.time()
-            for m in DONE_RE.finditer(text):
+            for m in DONE_RE.finditer(text, max(marker_from, scan_from)):
                 i = int(m.group(1))
                 if i == consumed:
                     finalize(jobs[i], opened.get(i, ""), time.time() - opened_at.get(i, last_progress))
@@ -150,6 +185,7 @@ def _run_launch(jobs, accore, cfg, timeout, stop_event, on_start, finalize, tmpd
                     scan_from = m.end()
                     if consumed < len(jobs):
                         on_start(jobs[consumed])
+            marker_from = marker_scan_start(text, marker_from)
             if consumed >= len(jobs):
                 break
             if stop_event is not None and stop_event.is_set():
@@ -160,7 +196,7 @@ def _run_launch(jobs, accore, cfg, timeout, stop_event, on_start, finalize, tmpd
                 break
             if proc.poll() is not None:
                 time.sleep(0.3)
-                if len(_decode(rd.buf)) == len(text):
+                if len(rd.buf) == console.byte_count:
                     fail_msg = f"accoreconsole exited early (rc={proc.returncode})"
                     break
             elif time.time() - last_progress > timeout:
