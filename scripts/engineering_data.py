@@ -1,7 +1,9 @@
 """Shared evidence schema and streaming SQLite/CSV persistence."""
 import csv
+import functools
 import hashlib
 import json
+import os
 import sqlite3
 from pathlib import Path
 from name_normalizer import normalize_name
@@ -28,8 +30,15 @@ def digest(path):
     return h.hexdigest()
 
 
+@functools.lru_cache(maxsize=1024)
+def _resolved(path, cwd):
+    # Path.resolve() hits the file system (~65 us on Windows) and evidence() runs for every
+    # parsed row; cwd is part of the key so a relative path never reuses another directory's answer.
+    return str(Path(path).resolve())
+
+
 def evidence(path, source_kind, source_position='', **values):
-    return dict(source_file=str(Path(path).resolve()), source_type=source_kind,
+    return dict(source_file=_resolved(os.fspath(path), os.getcwd()), source_type=source_kind,
                 source_location=str(source_position), evidence_level='PARSED', **values)
 
 
