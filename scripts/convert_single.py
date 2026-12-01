@@ -56,16 +56,22 @@ def copy_hashed(src, dest, n=1 << 20):
 
 def validate_dxf(path):
     """Return (status, detail). Never trust the AutoCAD return code alone."""
+    status, detail, _doc = read_valid_dxf(path)
+    return status, detail
+
+
+def read_valid_dxf(path):
+    """Return (status, detail, doc); ``doc`` is the parsed document when valid, else None."""
     p = Path(path)
     if not p.exists():
-        return "DXF_INVALID", "file missing"
+        return "DXF_INVALID", "file missing", None
     if p.stat().st_size == 0:
-        return "DXF_INVALID", "0 bytes"
+        return "DXF_INVALID", "0 bytes", None
     try:
-        ezdxf.readfile(str(p))
+        doc = ezdxf.readfile(str(p))
     except Exception as e:  # noqa: BLE001
-        return "DXF_INVALID", f"ezdxf: {type(e).__name__}: {e}"
-    return "DXF_VALID", ""
+        return "DXF_INVALID", f"ezdxf: {type(e).__name__}: {e}", None
+    return "DXF_VALID", "", doc
 
 
 def _short_path(p):
@@ -122,17 +128,20 @@ RETAINED_NOTE = "重轉失敗，既有 DXF 為上次結果"
 
 def install_dxf(tmp, dxf):
     """Validate the freshly saved ``tmp`` next to ``dxf`` and only then replace ``dxf``.
-    An invalid result is discarded so the previous good DXF stays. Returns (status, detail, size).
+    An invalid result is discarded so the previous good DXF stays.
+    Returns (status, detail, size, doc); ``doc`` is the ezdxf document parsed during validation
+    (None when invalid), so callers need not read the DXF again.
     PermissionError from moving ``tmp`` (AutoCAD still holding it) propagates to the caller."""
     dxf = Path(dxf)
     staging = dxf.with_name(f"{dxf.name}.{uuid.uuid4().hex}.part")
     publish_dxf(tmp, staging)
     try:
-        status, detail = validate_dxf(staging)
+        status, detail, doc = read_valid_dxf(staging)
         if status != "DXF_VALID":
-            return status, detail, 0
+            return status, detail, 0, None
         os.replace(staging, dxf)
-        return status, detail, dxf.stat().st_size
+        doc.filename = str(dxf)
+        return status, detail, dxf.stat().st_size, doc
     finally:
         staging.unlink(missing_ok=True)
 
@@ -194,8 +203,12 @@ def run_accore(cmd, timeout, stop_event=None):
             return -1, out, err, why
 
 
-def convert(dwg, dxf, accore, cfg=None, timeout=300, overwrite=False, stop_event=None):
-    """Returns dict(source, output, status, return_code, file_size, elapsed_seconds, error)."""
+def convert(dwg, dxf, accore, cfg=None, timeout=300, overwrite=False, stop_event=None, keep_doc=False):
+    """Returns dict(source, output, status, return_code, file_size, elapsed_seconds, error).
+
+    With ``keep_doc=True`` a valid result also carries ``doc``: the ezdxf document parsed during
+    validation, so the caller does not have to read the DXF again.
+    """
     cfg = cfg or load_config()
     dwg, dxf = Path(dwg), Path(dxf)
     logs = resolve(cfg, "output_dir") / "logs"
@@ -250,7 +263,9 @@ def convert(dwg, dxf, accore, cfg=None, timeout=300, overwrite=False, stop_event
             elif tmp_dxf.stat().st_size == 0:
                 rec["error"] = "DXF is 0 bytes"
         if not rec["error"]:
-            rec["status"], rec["error"], rec["file_size"] = install_dxf(tmp_dxf, dxf)
+            rec["status"], rec["error"], rec["file_size"], doc = install_dxf(tmp_dxf, dxf)
+            if keep_doc and doc is not None:
+                rec["doc"] = doc
         else:
             rec["status"] = "DXF_INVALID"
             if tmp_dxf.exists():

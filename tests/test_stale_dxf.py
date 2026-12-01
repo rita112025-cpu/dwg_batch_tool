@@ -35,8 +35,8 @@ def test_install_dxf_keeps_existing_output_when_new_one_is_invalid(tmp_path):
     old = _old_dxf(dxf)
     tmp = tmp_path / "new.dxf"
     tmp.write_text("not a dxf")
-    status, _, _ = convert_single.install_dxf(tmp, dxf)
-    assert status == "DXF_INVALID"
+    status, _, _, doc = convert_single.install_dxf(tmp, dxf)
+    assert status == "DXF_INVALID" and doc is None
     assert dxf.read_bytes() == old
     assert not tmp.exists()
     assert not [p for p in tmp_path.iterdir() if p.name not in ("a.dxf",)]
@@ -47,9 +47,10 @@ def test_install_dxf_replaces_output_when_new_one_is_valid(tmp_path):
     old = _old_dxf(dxf)
     tmp = tmp_path / "new.dxf"
     ezdxf.new().saveas(tmp)
-    status, detail, size = convert_single.install_dxf(tmp, dxf)
+    status, detail, size, doc = convert_single.install_dxf(tmp, dxf)
     assert (status, detail) == ("DXF_VALID", "")
     assert dxf.read_bytes() != old and size == dxf.stat().st_size
+    assert doc is not None and doc.filename == str(dxf)  # parsed once, reusable by the caller
     assert not tmp.exists()
 
 
