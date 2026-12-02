@@ -8,11 +8,22 @@ from pathlib import Path
 
 import dwg_version
 import pipeline
-from gui_model import TaskError
+from gui_model import TaskError, classify_outcome, friendly_failure
 
-# state/verdict/body feed the result banner; status_line is the scan-label text ("" = clear it);
-# log is (level, message) or None.
+# state/verdict/body feed the result banner; status_line is the scan-label text ("" = clear it,
+# None = leave it alone); log is (level, message) or None.
 Rendered = namedtuple("Rendered", "state verdict body status_line log")
+
+
+def failed_files_block(items):
+    """The "失敗檔案" section appended to a result body (first 8, friendly text), or ""."""
+    items = list(items or [])
+    if not items:
+        return ""
+    shown = "\n".join(f"  - {friendly_failure(item)}" for item in items[:8])
+    if len(items) > 8:
+        shown += f"\n  ... 另有 {len(items) - 8} 個（見 errors.log）"
+    return f"\n\n失敗檔案：\n{shown}"
 
 
 def _require_input_dir(src):
@@ -76,3 +87,31 @@ def render_versions(result):
             f"異常：{result['invalid']}　DWT：{result['dwt']}\n結果：{result['csv']}")
     return Rendered(state, "版本表完成", body, status_line,
                     ("OK", f"DWG/DWT 版本表已輸出：{result['csv']}"))
+
+
+# ---------- engineering-data analysis ----------
+def prepare_analysis(cfg, recursive, chosen_inputs):
+    """``cfg`` is the GUI's current config; ``chosen_inputs`` the files picked by hand (may be empty,
+    then the input folder is used). Returns run parameters or raises TaskError."""
+    cfg = dict(cfg, recursive=recursive)
+    inputs = list(chosen_inputs) or [cfg["input_dir"]]
+    if not cfg["output_dir"] or any(not p or not Path(p).exists() for p in inputs):
+        raise TaskError("路徑錯誤", "請選擇存在的輸入檔案／資料夾，並指定輸出資料夾。")
+    return dict(cfg=cfg, inputs=inputs)
+
+
+def run_analysis(params, log, progress, stop_event):
+    return pipeline.run_pipeline(params["cfg"], dict(multiformat=True, inputs=params["inputs"]),
+                                 log=log, progress=progress, stop_event=stop_event)
+
+
+def render_analysis(result):
+    state, verdict = classify_outcome(result)
+    lines = [
+        f"檔案：{result.get('total', 0)}　成功：{result.get('ok', 0)}　"
+        f"失敗：{result.get('failed', 0)}　略過：{result.get('skipped', 0)}　"
+        f"警告：{result.get('warnings', 0)}",
+    ]
+    if result.get("fatal"):
+        lines.append(f"錯誤：{result['fatal']}")
+    return Rendered(state, verdict, "\n".join(lines) + failed_files_block(result.get("failed_files")), None, None)
