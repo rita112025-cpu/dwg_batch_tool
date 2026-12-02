@@ -12,6 +12,7 @@ import dwgdiff
 import fontfix
 import layerstd
 import pipeline
+import proxybatch
 from gui_model import TaskError, classify_outcome, friendly_failure
 
 # state/verdict/body feed the result banner; status_line is the scan-label text ("" = clear it,
@@ -214,6 +215,43 @@ def render_layerstd(result):
         f"檔案：{result.get('dwg', 0)}　已檢查：{result.get('ok', 0)}　失敗：{result.get('failed', 0)}",
         f"違規：{result.get('violations', 0)}（錯誤 {result.get('errors', 0)}）",
         "報告：layer_check/layer_check_report.html",
+    ]
+    if result.get("fatal"):
+        lines.append(f"錯誤：{result['fatal']}")
+    return Rendered(state, verdict, "\n".join(lines) + failed_files_block(result.get("failed_files")), None, None)
+
+
+# ---------- AutoCAD precondition (tasks that drive accoreconsole) ----------
+def require_accore(env_ok, action):
+    if not env_ok:
+        raise TaskError(f"無法{action}", "找不到可用的 accoreconsole；請先完成環境設定並重新檢查。")
+
+
+# ---------- Revit proxy graphics ----------
+def prepare_proxygraphics(env_ok, src, dst, *, accore, recursive, overwrite, timeout):
+    """AutoCAD must be available first; then the folders are checked."""
+    require_accore(env_ok, "設定代理圖形")
+    src, dst = check_folders(src, dst)
+    return dict(src=src, dst=dst, accore=accore, recursive=recursive, overwrite=overwrite, timeout=timeout)
+
+
+def run_proxygraphics(params, log, progress, stop_event):
+    return proxybatch.run(
+        params["src"], params["dst"], params["accore"], recursive=params["recursive"],
+        overwrite=params["overwrite"], timeout=params["timeout"],
+        stop_event=stop_event, progress=progress, log=log,
+    )
+
+
+def render_proxygraphics(result):
+    if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
+        state, verdict = "warning", "沒有找到 DWG"
+    else:
+        state, verdict = classify_outcome(result)
+    lines = [
+        f"DWG：{result.get('dwg', 0)}　成功：{result.get('ok', 0)}　"
+        f"失敗：{result.get('failed', 0)}　略過：{result.get('skipped', 0)}",
+        "結果：logs/proxygraphics_results.csv",
     ]
     if result.get("fatal"):
         lines.append(f"錯誤：{result['fatal']}")
