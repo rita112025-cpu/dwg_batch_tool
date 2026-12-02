@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import common  # noqa: E402
 import env_check  # noqa: E402
 import pipeline  # noqa: E402
-import dwg_version  # noqa: E402
+import dwg_version  # noqa: E402,F401  (tests patch app.dwg_version)
 import fontfix  # noqa: E402
 import fontfix_batch  # noqa: E402
 import proxybatch  # noqa: E402
@@ -30,6 +30,7 @@ import layerstd  # noqa: E402
 import parallel  # noqa: E402
 import titleblock  # noqa: E402
 import titleblock_batch  # noqa: E402
+import gui_tasks  # noqa: E402
 
 try:  # crisp text on high-DPI Windows displays
     import ctypes
@@ -1097,13 +1098,7 @@ class App:
         return dict(input_dir=src, recursive=self.opts["recursive"].get())
 
     def _prepare_versions(self):
-        src = self.v_in.get().strip()
-        dst = self.v_out.get().strip()
-        if not Path(src).is_dir():
-            raise TaskError("輸入資料夾不存在", src or "請選擇輸入資料夾")
-        if not dst:
-            raise TaskError("請指定輸出資料夾", "")
-        return dict(input_dir=src, output_dir=dst, recursive=self.opts["recursive"].get())
+        return gui_tasks.prepare_versions(self.v_in.get(), self.v_out.get(), self.opts["recursive"].get())
 
     def _prepare_fontfix(self):
         self._require_accore("修復字體")
@@ -1272,14 +1267,7 @@ class App:
         return pipeline.scan(params["input_dir"], params["recursive"])
 
     def _run_versions(self, params, log, progress):
-        csv_path = Path(params["output_dir"]) / "csv" / "dwg_versions.csv"
-        rows = dwg_version.write_version_csv(
-            [Path(params["input_dir"])], csv_path, recursive=params["recursive"])
-        ok = sum(row["status"] == "OK" for row in rows)
-        unknown = sum(row["status"] == "UNKNOWN_CODE" for row in rows)
-        return dict(csv=str(csv_path), total=len(rows), ok=ok, unknown=unknown,
-                    invalid=len(rows) - ok - unknown,
-                    dwt=sum(row["extension"] == ".dwt" for row in rows))
+        return gui_tasks.run_versions(params)
 
     def _run_fontfix(self, params, log, progress):
         return fontfix_batch.run(
@@ -1390,17 +1378,11 @@ class App:
             f"檔案：{total}　DWG：{result['dwg']}　DXF：{result['dxf']}　資料夾：{result['folders']}")
 
     def _render_versions(self, result):
-        if result.get("fatal"):
-            self.v_scan.set("")
-            return "failed", "版本表失敗", f"錯誤：{result['fatal']}"
-        self.v_scan.set(
-            f"版本表完成：{result['total']} 檔（DWT {result['dwt']}）｜已辨識：{result['ok']}｜"
-            f"未知代碼：{result['unknown']}｜異常：{result['invalid']}")
-        self._log("OK", f"DWG/DWT 版本表已輸出：{result['csv']}")
-        state = "warning" if result["unknown"] or result["invalid"] else "success"
-        return state, "版本表完成", (
-            f"檔案：{result['total']}　已辨識：{result['ok']}　未知代碼：{result['unknown']}　"
-            f"異常：{result['invalid']}　DWT：{result['dwt']}\n結果：{result['csv']}")
+        out = gui_tasks.render_versions(result)
+        self.v_scan.set(out.status_line)
+        if out.log:
+            self._log(*out.log)
+        return out.state, out.verdict, out.body
 
     def _render_fontfix(self, result):
         if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
