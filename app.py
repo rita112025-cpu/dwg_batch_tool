@@ -25,7 +25,7 @@ import dwgtext  # noqa: E402
 import textbatch  # noqa: E402
 import layerclass  # noqa: E402
 import layerbatch  # noqa: E402
-import dwgdiff  # noqa: E402
+import dwgdiff  # noqa: E402,F401  (tests patch app.dwgdiff)
 import layerstd  # noqa: E402
 import parallel  # noqa: E402
 import titleblock  # noqa: E402
@@ -1191,31 +1191,10 @@ class App:
         return gui_tasks.prepare_analysis(self._current_cfg(), self.opts["recursive"].get(), self.analysis_inputs)
 
     def _prepare_diff(self):
-        old, new = self.v_df_old.get().strip(), self.v_df_new.get().strip()
-        dst = self.v_out.get().strip()
-        if not old or not new or not dst:
-            raise TaskError("路徑錯誤", "請指定舊版、新版與輸出資料夾。")
-        if not Path(old).exists() or not Path(new).exists():
-            raise TaskError("路徑錯誤", "舊版或新版的檔案／資料夾不存在。")
-        # dwgdiff writes converted DXFs under the output folder; inside an input tree a later
-        # run would scan them as inputs.
-        for label, path in (("舊版", old), ("新版", new)):
-            if Path(path).is_dir():
-                problem = fontfix.directory_problem(path, dst)
-                if problem:
-                    raise TaskError("路徑錯誤", f"{label}：{problem}")
-        raw = self.v_df_tol.get().strip()
-        try:
-            tolerance = float(raw)
-        except ValueError:
-            raise TaskError("座標容差錯誤", "座標容差必須是數字。") from None
-        if tolerance < 0:
-            raise TaskError("座標容差錯誤", "座標容差不可為負數。")
-        return dict(
-            old=old, new=new, dst=dst, accore=self._accore(), tolerance=tolerance,
-            recursive=self.opts["recursive"].get(), use_handles=self.v_df_handles.get(),
-            include_paper=self.v_df_paper.get(), timeout=int(self.cfg.get("timeout_seconds", 300)),
-        )
+        return gui_tasks.prepare_diff(
+            self.v_df_old.get(), self.v_df_new.get(), self.v_out.get(), self.v_df_tol.get(),
+            accore=self._accore(), recursive=self.opts["recursive"].get(), use_handles=self.v_df_handles.get(),
+            include_paper=self.v_df_paper.get(), timeout=int(self.cfg.get("timeout_seconds", 300)))
 
     def _prepare_layerstd(self):
         src, dst = self._text_folders()
@@ -1316,12 +1295,7 @@ class App:
         return gui_tasks.run_analysis(params, log, progress, self.stop_event)
 
     def _run_diff(self, params, log, progress):
-        return dwgdiff.run(
-            params["old"], params["new"], params["dst"], params["accore"], tolerance=params["tolerance"],
-            recursive=params["recursive"], use_handles=params["use_handles"],
-            include_paper=params["include_paper"], timeout=params["timeout"],
-            stop_event=self.stop_event, on_progress=progress, log=log,
-        )
+        return gui_tasks.run_diff(params, log, progress, self.stop_event)
 
     def _run_layerstd(self, params, log, progress):
         return layerstd.run(
@@ -1462,20 +1436,7 @@ class App:
         return self._show_rendered(gui_tasks.render_analysis(result))
 
     def _render_diff(self, result):
-        if result.get("pairs", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
-            state, verdict = "warning", "沒有找到可比對的 DWG / DXF"
-        else:
-            state, verdict = classify_outcome(result)
-        lines = [
-            f"配對：{result.get('pairs', 0)}　有差異：{result.get('changed', 0)}　"
-            f"相同：{result.get('identical', 0)}　只在一邊：{result.get('skipped', 0)}　"
-            f"失敗：{result.get('failed', 0)}",
-            f"新增：{result.get('added', 0)}　刪除：{result.get('removed', 0)}　修改：{result.get('modified', 0)}",
-            "結果：dwgdiff/diff_summary.csv、dwgdiff/diff_details.csv",
-        ]
-        if result.get("fatal"):
-            lines.append(f"錯誤：{result['fatal']}")
-        return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
+        return self._show_rendered(gui_tasks.render_diff(result))
 
     def _render_layerstd(self, result):
         if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):

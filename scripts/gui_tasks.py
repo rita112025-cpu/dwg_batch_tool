@@ -7,6 +7,8 @@ from collections import namedtuple
 from pathlib import Path
 
 import dwg_version
+import dwgdiff
+import fontfix
 import pipeline
 from gui_model import TaskError, classify_outcome, friendly_failure
 
@@ -111,6 +113,57 @@ def render_analysis(result):
         f"檔案：{result.get('total', 0)}　成功：{result.get('ok', 0)}　"
         f"失敗：{result.get('failed', 0)}　略過：{result.get('skipped', 0)}　"
         f"警告：{result.get('warnings', 0)}",
+    ]
+    if result.get("fatal"):
+        lines.append(f"錯誤：{result['fatal']}")
+    return Rendered(state, verdict, "\n".join(lines) + failed_files_block(result.get("failed_files")), None, None)
+
+
+# ---------- drawing diff ----------
+def prepare_diff(old, new, dst, tolerance_text, *, accore, recursive, use_handles, include_paper, timeout):
+    """Validate the diff inputs (all raw widget text) and build the run parameters, or raise TaskError."""
+    old, new, dst = (old or "").strip(), (new or "").strip(), (dst or "").strip()
+    if not old or not new or not dst:
+        raise TaskError("路徑錯誤", "請指定舊版、新版與輸出資料夾。")
+    if not Path(old).exists() or not Path(new).exists():
+        raise TaskError("路徑錯誤", "舊版或新版的檔案／資料夾不存在。")
+    # dwgdiff writes converted DXFs under the output folder; inside an input tree a later
+    # run would scan them as inputs.
+    for label, path in (("舊版", old), ("新版", new)):
+        if Path(path).is_dir():
+            problem = fontfix.directory_problem(path, dst)
+            if problem:
+                raise TaskError("路徑錯誤", f"{label}：{problem}")
+    try:
+        tolerance = float((tolerance_text or "").strip())
+    except ValueError:
+        raise TaskError("座標容差錯誤", "座標容差必須是數字。") from None
+    if tolerance < 0:
+        raise TaskError("座標容差錯誤", "座標容差不可為負數。")
+    return dict(old=old, new=new, dst=dst, accore=accore, tolerance=tolerance, recursive=recursive,
+                use_handles=use_handles, include_paper=include_paper, timeout=timeout)
+
+
+def run_diff(params, log, progress, stop_event):
+    return dwgdiff.run(
+        params["old"], params["new"], params["dst"], params["accore"], tolerance=params["tolerance"],
+        recursive=params["recursive"], use_handles=params["use_handles"],
+        include_paper=params["include_paper"], timeout=params["timeout"],
+        stop_event=stop_event, on_progress=progress, log=log,
+    )
+
+
+def render_diff(result):
+    if result.get("pairs", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
+        state, verdict = "warning", "沒有找到可比對的 DWG / DXF"
+    else:
+        state, verdict = classify_outcome(result)
+    lines = [
+        f"配對：{result.get('pairs', 0)}　有差異：{result.get('changed', 0)}　"
+        f"相同：{result.get('identical', 0)}　只在一邊：{result.get('skipped', 0)}　"
+        f"失敗：{result.get('failed', 0)}",
+        f"新增：{result.get('added', 0)}　刪除：{result.get('removed', 0)}　修改：{result.get('modified', 0)}",
+        "結果：dwgdiff/diff_summary.csv、dwgdiff/diff_details.csv",
     ]
     if result.get("fatal"):
         lines.append(f"錯誤：{result['fatal']}")
