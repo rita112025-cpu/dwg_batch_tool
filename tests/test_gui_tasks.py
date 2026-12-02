@@ -249,3 +249,79 @@ def test_render_diff_states():
     assert fatal.state == "failed" and "錯誤：boom" in fatal.body
     bad = gui_tasks.render_diff(dict(done, failed=1, failed_files=["a.dwg: FAILED"]))
     assert "失敗檔案：" in bad.body
+
+
+# ---------- shared folder check + layer-standard check ----------
+import layerstd  # noqa: E402
+
+SAMPLE_STANDARD = str(Path(__file__).resolve().parent.parent / "samples" / "layer_standard.csv")
+_LS_OPTS = dict(accore="acc.exe", recursive=False, overwrite=True, timeout=120)
+
+
+def test_check_folders_returns_stripped_paths(tmp_path):
+    (tmp_path / "in").mkdir()
+    assert gui_tasks.check_folders(f" {tmp_path / 'in'} ", f" {tmp_path / 'out'} ") == (
+        str(tmp_path / "in"), str(tmp_path / "out"))
+
+
+@pytest.mark.parametrize("src, dst, message", [
+    ("", "o", "請選擇輸入資料夾"), ("x", "", "請指定輸出資料夾"), ("{missing}", "o", "輸入資料夾不存在"),
+])
+def test_check_folders_reports_the_problem(tmp_path, src, dst, message):
+    with pytest.raises(TaskError) as e:
+        gui_tasks.check_folders(src.replace("{missing}", str(tmp_path / "gone")), dst)
+    assert (e.value.title, e.value.message) == ("路徑錯誤", message)
+
+
+def test_check_folders_rejects_output_inside_input(tmp_path):
+    with pytest.raises(TaskError) as e:
+        gui_tasks.check_folders(str(tmp_path), str(tmp_path / "out"))
+    assert e.value.title == "路徑錯誤"
+
+
+def test_prepare_layerstd_builds_params(tmp_path):
+    (tmp_path / "in").mkdir()
+    p = gui_tasks.prepare_layerstd(str(tmp_path / "in"), str(tmp_path / "out"), f" {SAMPLE_STANDARD} ", **_LS_OPTS)
+    assert p == dict(src=str(tmp_path / "in"), dst=str(tmp_path / "out"), standard=SAMPLE_STANDARD, **_LS_OPTS)
+
+
+def test_prepare_layerstd_checks_folders_before_the_standard_file(tmp_path):
+    with pytest.raises(TaskError) as e:                       # both are wrong: the folder error wins
+        gui_tasks.prepare_layerstd(str(tmp_path / "gone"), str(tmp_path / "o"), str(tmp_path / "no.csv"), **_LS_OPTS)
+    assert e.value.title == "路徑錯誤"
+
+
+def test_prepare_layerstd_rejects_missing_or_bad_standard(tmp_path):
+    (tmp_path / "in").mkdir()
+    for bad in (tmp_path / "missing.csv", tmp_path / "bad.json"):
+        if bad.suffix == ".json":
+            bad.write_text("[1, 2]", encoding="utf-8")        # JSON, but not an object
+        with pytest.raises(TaskError) as e:
+            gui_tasks.prepare_layerstd(str(tmp_path / "in"), str(tmp_path / "out"), str(bad), **_LS_OPTS)
+        assert e.value.title == "圖層標準檔" and e.value.message
+
+
+def test_run_layerstd_forwards_every_parameter(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(layerstd, "run", lambda *a, **k: seen.update(args=a, kwargs=k) or dict(dwg=1))
+    params = dict(src="s", dst="d", standard="std.csv", **_LS_OPTS)
+    prog, log, ev = object(), object(), object()
+    assert gui_tasks.run_layerstd(params, log, prog, ev) == dict(dwg=1)
+    assert seen["args"] == ("s", "d", "std.csv", "acc.exe")
+    assert seen["kwargs"] == dict(recursive=False, overwrite=True, timeout=120, stop_event=ev,
+                                  progress=prog, log=log)
+
+
+def test_render_layerstd_states():
+    clean = gui_tasks.render_layerstd(dict(dwg=2, ok=2, failed=0, violations=0, errors=0))
+    assert (clean.state, clean.verdict) == ("success", "全部完成")
+    assert clean.body.splitlines()[:2] == ["檔案：2　已檢查：2　失敗：0", "違規：0（錯誤 0）"]
+    assert clean.body.splitlines()[2] == "報告：layer_check/layer_check_report.html"
+    dirty = gui_tasks.render_layerstd(dict(dwg=2, ok=2, violations=3, errors=1))
+    assert (dirty.state, dirty.verdict) == ("warning", "檢查完成，有圖層不符合標準")
+    empty = gui_tasks.render_layerstd(dict(dwg=0))
+    assert (empty.state, empty.verdict) == ("warning", "沒有找到 DWG / DXF")
+    assert gui_tasks.render_layerstd(dict(dwg=0, stopped=True)).state == "warning"
+    failed = gui_tasks.render_layerstd(dict(dwg=0, fatal="boom"))
+    assert failed.state == "failed" and "錯誤：boom" in failed.body
+    assert gui_tasks.render_layerstd(dict(dwg=1, ok=0, failed=1, failed_files=["a.dxf: FAILED"])).state == "failed"
