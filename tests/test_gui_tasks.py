@@ -163,3 +163,89 @@ def test_render_analysis_states():
     assert part.state == "warning" and "失敗檔案：" in part.body
     fatal = gui_tasks.render_analysis(dict(fatal="boom"))
     assert fatal.state == "failed" and "錯誤：boom" in fatal.body
+
+
+# ---------- drawing diff ----------
+import dwgdiff  # noqa: E402
+
+_DIFF_OPTS = dict(accore="acc.exe", recursive=True, use_handles=False, include_paper=True, timeout=300)
+
+
+def _dirs(tmp_path):
+    old, new, out = tmp_path / "old", tmp_path / "new", tmp_path / "out"
+    old.mkdir()
+    new.mkdir()
+    return str(old), str(new), str(out)
+
+
+def test_prepare_diff_builds_params(tmp_path):
+    old, new, out = _dirs(tmp_path)
+    p = gui_tasks.prepare_diff(f" {old} ", f" {new} ", f" {out} ", " 0.5 ", **_DIFF_OPTS)
+    assert p == dict(old=old, new=new, dst=out, tolerance=0.5, **_DIFF_OPTS)
+
+
+def test_prepare_diff_accepts_files_and_zero_tolerance(tmp_path):
+    a, b = tmp_path / "a.dxf", tmp_path / "b.dxf"
+    a.write_text("x")
+    b.write_text("x")
+    assert gui_tasks.prepare_diff(str(a), str(b), str(tmp_path / "o"), "0", **_DIFF_OPTS)["tolerance"] == 0.0
+
+
+@pytest.mark.parametrize("old, new, out", [("", "n", "o"), ("o", "", "o"), ("o", "n", "  ")])
+def test_prepare_diff_requires_all_three_paths(old, new, out):
+    with pytest.raises(TaskError) as e:
+        gui_tasks.prepare_diff(old, new, out, "0.01", **_DIFF_OPTS)
+    assert (e.value.title, e.value.message) == ("路徑錯誤", "請指定舊版、新版與輸出資料夾。")
+
+
+def test_prepare_diff_rejects_missing_inputs(tmp_path):
+    _, new, out = _dirs(tmp_path)
+    with pytest.raises(TaskError) as e:
+        gui_tasks.prepare_diff(str(tmp_path / "gone"), new, out, "0.01", **_DIFF_OPTS)
+    assert e.value.message == "舊版或新版的檔案／資料夾不存在。"
+
+
+def test_prepare_diff_rejects_output_inside_an_input_folder(tmp_path):
+    old, new, _ = _dirs(tmp_path)
+    with pytest.raises(TaskError) as e:
+        gui_tasks.prepare_diff(old, new, str(Path(old) / "out"), "0.01", **_DIFF_OPTS)
+    assert e.value.title == "路徑錯誤" and e.value.message.startswith("舊版：")
+    with pytest.raises(TaskError) as e:
+        gui_tasks.prepare_diff(old, new, str(Path(new) / "out"), "0.01", **_DIFF_OPTS)
+    assert e.value.message.startswith("新版：")
+
+
+@pytest.mark.parametrize("raw, message", [("abc", "座標容差必須是數字。"), ("", "座標容差必須是數字。"),
+                                          ("-0.1", "座標容差不可為負數。")])
+def test_prepare_diff_rejects_bad_tolerance(tmp_path, raw, message):
+    old, new, out = _dirs(tmp_path)
+    with pytest.raises(TaskError) as e:
+        gui_tasks.prepare_diff(old, new, out, raw, **_DIFF_OPTS)
+    assert (e.value.title, e.value.message) == ("座標容差錯誤", message)
+
+
+def test_run_diff_forwards_every_parameter(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(dwgdiff, "run", lambda *a, **k: seen.update(args=a, kwargs=k) or dict(pairs=1))
+    params = dict(old="o", new="n", dst="d", tolerance=0.2, **_DIFF_OPTS)
+    prog, log, ev = object(), object(), object()
+    assert gui_tasks.run_diff(params, log, prog, ev) == dict(pairs=1)
+    assert seen["args"] == ("o", "n", "d", "acc.exe")
+    assert seen["kwargs"] == dict(tolerance=0.2, recursive=True, use_handles=False, include_paper=True,
+                                  timeout=300, stop_event=ev, on_progress=prog, log=log)
+
+
+def test_render_diff_states():
+    done = dict(pairs=3, changed=1, identical=2, skipped=0, failed=0, added=4, removed=1, modified=2)
+    ok = gui_tasks.render_diff(done)
+    assert ok.state == "success"
+    assert ok.body.splitlines()[:2] == ["配對：3　有差異：1　相同：2　只在一邊：0　失敗：0", "新增：4　刪除：1　修改：2"]
+    assert ok.body.splitlines()[2] == "結果：dwgdiff/diff_summary.csv、dwgdiff/diff_details.csv"
+    assert (ok.status_line, ok.log) == (None, None)
+    empty = gui_tasks.render_diff(dict(pairs=0))
+    assert (empty.state, empty.verdict) == ("warning", "沒有找到可比對的 DWG / DXF")
+    assert gui_tasks.render_diff(dict(pairs=0, stopped=True)).state == "warning"      # stopped, not "empty"
+    fatal = gui_tasks.render_diff(dict(pairs=0, fatal="boom"))
+    assert fatal.state == "failed" and "錯誤：boom" in fatal.body
+    bad = gui_tasks.render_diff(dict(done, failed=1, failed_files=["a.dwg: FAILED"]))
+    assert "失敗檔案：" in bad.body
