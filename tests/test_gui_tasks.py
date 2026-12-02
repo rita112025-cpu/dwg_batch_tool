@@ -102,3 +102,64 @@ def test_render_scan_fatal():
     out = gui_tasks.render_scan(dict(fatal="boom"))
     assert (out.state, out.verdict, out.body) == ("failed", "掃描失敗", "錯誤：boom")
     assert out.status_line == "" and out.log is None
+
+
+# ---------- failed-files block (shared by every render) ----------
+def test_failed_files_block_empty_and_truncated():
+    assert gui_tasks.failed_files_block(None) == "" and gui_tasks.failed_files_block([]) == ""
+    one = gui_tasks.failed_files_block(["C:/in/bad.dwg: DXF_INVALID timeout after 300s"])
+    assert one.startswith("\n\n失敗檔案：\n  - bad.dwg — ")
+    many = gui_tasks.failed_files_block([f"f{i}.dwg: FAILED" for i in range(10)])
+    assert many.count("\n  - ") == 8 and many.endswith("\n  ... 另有 2 個（見 errors.log）")
+
+
+# ---------- engineering-data analysis ----------
+def test_prepare_analysis_defaults_to_input_dir(tmp_path):
+    cfg = dict(input_dir=str(tmp_path), output_dir=str(tmp_path / "o"))
+    p = gui_tasks.prepare_analysis(cfg, False, [])
+    assert p["inputs"] == [str(tmp_path)] and p["cfg"]["recursive"] is False
+    assert "recursive" not in cfg                      # the caller's cfg is not modified
+
+
+def test_prepare_analysis_uses_chosen_files(tmp_path):
+    f = tmp_path / "a.pdf"
+    f.write_text("x")
+    p = gui_tasks.prepare_analysis(dict(input_dir="nope", output_dir="o"), True, [str(f)])
+    assert p["inputs"] == [str(f)]
+
+
+@pytest.mark.parametrize("input_dir, output_dir, chosen", [
+    ("missing-dir", "out", []),          # input folder does not exist
+    ("", "out", []),                     # nothing chosen at all
+    ("{tmp}", "", []),                   # no output folder
+    ("{tmp}", "out", ["missing.pdf"]),   # a chosen file is gone
+])
+def test_prepare_analysis_rejects_bad_paths(tmp_path, input_dir, output_dir, chosen):
+    cfg = dict(input_dir=input_dir.replace("{tmp}", str(tmp_path)), output_dir=output_dir)
+    with pytest.raises(TaskError) as e:
+        gui_tasks.prepare_analysis(cfg, True, chosen)
+    assert e.value.title == "路徑錯誤"
+
+
+def test_run_analysis_calls_pipeline(monkeypatch):
+    seen = {}
+
+    def fake(cfg, opts, log=None, progress=None, stop_event=None):
+        seen.update(cfg=cfg, opts=opts, log=log, progress=progress, stop=stop_event)
+        return dict(total=1)
+
+    monkeypatch.setattr(pipeline, "run_pipeline", fake)
+    log, prog, ev = object(), object(), object()
+    assert gui_tasks.run_analysis(dict(cfg={"a": 1}, inputs=["x"]), log, prog, ev) == dict(total=1)
+    assert seen == dict(cfg={"a": 1}, opts=dict(multiformat=True, inputs=["x"]), log=log, progress=prog, stop=ev)
+
+
+def test_render_analysis_states():
+    ok = gui_tasks.render_analysis(dict(total=3, ok=3, failed=0, skipped=0, warnings=0))
+    assert (ok.state, ok.verdict) == ("success", "全部完成")
+    assert ok.body == "檔案：3　成功：3　失敗：0　略過：0　警告：0"
+    assert (ok.status_line, ok.log) == (None, None)    # analysis leaves the scan label alone
+    part = gui_tasks.render_analysis(dict(total=2, ok=1, failed=1, failed_files=["a.dxf: FAILED"]))
+    assert part.state == "warning" and "失敗檔案：" in part.body
+    fatal = gui_tasks.render_analysis(dict(fatal="boom"))
+    assert fatal.state == "failed" and "錯誤：boom" in fatal.body

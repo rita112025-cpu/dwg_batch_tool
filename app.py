@@ -1188,12 +1188,7 @@ class App:
         return dict(cfg=cfg, opts={key: var.get() for key, var in self.opts.items()})
 
     def _prepare_analysis(self):
-        cfg = self._current_cfg()
-        cfg["recursive"] = self.opts["recursive"].get()
-        inputs = self.analysis_inputs or [cfg["input_dir"]]
-        if not cfg["output_dir"] or any(not Path(p).exists() for p in inputs):
-            raise TaskError("路徑錯誤", "請選擇存在的輸入檔案／資料夾，並指定輸出資料夾。")
-        return dict(cfg=cfg, inputs=inputs)
+        return gui_tasks.prepare_analysis(self._current_cfg(), self.opts["recursive"].get(), self.analysis_inputs)
 
     def _prepare_diff(self):
         old, new = self.v_df_old.get().strip(), self.v_df_new.get().strip()
@@ -1318,8 +1313,7 @@ class App:
                                      stop_event=self.stop_event)
 
     def _run_analysis(self, params, log, progress):
-        return pipeline.run_pipeline(params["cfg"], dict(multiformat=True, inputs=params["inputs"]),
-                                     log=log, progress=progress, stop_event=self.stop_event)
+        return gui_tasks.run_analysis(params, log, progress, self.stop_event)
 
     def _run_diff(self, params, log, progress):
         return dwgdiff.run(
@@ -1353,17 +1347,12 @@ class App:
     # ---- render: turn one finished result into (state, verdict, body) ----
     @staticmethod
     def _failed_files_block(items):
-        items = list(items or [])
-        if not items:
-            return ""
-        shown = "\n".join(f"  - {friendly_failure(item)}" for item in items[:8])
-        if len(items) > 8:
-            shown += f"\n  ... 另有 {len(items) - 8} 個（見 errors.log）"
-        return f"\n\n失敗檔案：\n{shown}"
+        return gui_tasks.failed_files_block(items)
 
     def _show_rendered(self, out):
         """Apply a gui_tasks.Rendered: status label + log entry; returns (state, verdict, body)."""
-        self.v_scan.set(out.status_line)
+        if out.status_line is not None:
+            self.v_scan.set(out.status_line)
         if out.log:
             self._log(*out.log)
         return out.state, out.verdict, out.body
@@ -1470,15 +1459,7 @@ class App:
         return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
 
     def _render_analysis(self, result):
-        state, verdict = classify_outcome(result)
-        lines = [
-            f"檔案：{result.get('total', 0)}　成功：{result.get('ok', 0)}　"
-            f"失敗：{result.get('failed', 0)}　略過：{result.get('skipped', 0)}　"
-            f"警告：{result.get('warnings', 0)}",
-        ]
-        if result.get("fatal"):
-            lines.append(f"錯誤：{result['fatal']}")
-        return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
+        return self._show_rendered(gui_tasks.render_analysis(result))
 
     def _render_diff(self, result):
         if result.get("pairs", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
