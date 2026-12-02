@@ -19,7 +19,7 @@ import pipeline  # noqa: E402
 import dwg_version  # noqa: E402,F401  (tests patch app.dwg_version)
 import fontfix  # noqa: E402
 import fontfix_batch  # noqa: E402
-import proxybatch  # noqa: E402
+import proxybatch  # noqa: E402,F401  (tests patch app.proxybatch)
 import dwgtext  # noqa: E402
 import textbatch  # noqa: E402
 import layerclass  # noqa: E402
@@ -1056,8 +1056,7 @@ class App:
 
     # ---------- task settings: validate -> run -> render ----------
     def _require_accore(self, action):
-        if not self.env_ok:
-            raise TaskError(f"無法{action}", "找不到可用的 accoreconsole；請先完成環境設定並重新檢查。")
+        gui_tasks.require_accore(self.env_ok, action)
 
     def _fontfix_version(self):
         label = self.ff_version_box.get()
@@ -1107,13 +1106,10 @@ class App:
         )
 
     def _prepare_proxygraphics(self):
-        self._require_accore("設定代理圖形")
-        src, dst = self._text_folders()
-        return dict(
-            src=src, dst=dst, accore=self.cfg.get("accoreconsole", ""),
+        return gui_tasks.prepare_proxygraphics(
+            self.env_ok, self.v_in.get(), self.v_out.get(), accore=self.cfg.get("accoreconsole", ""),
             recursive=self.opts["recursive"].get(), overwrite=self.v_pg_overwrite.get(),
-            timeout=int(self.cfg.get("timeout_seconds", 300)),
-        )
+            timeout=int(self.cfg.get("timeout_seconds", 300)))
 
     def _prepare_extract(self):
         self._require_accore("擷取文字")
@@ -1236,11 +1232,7 @@ class App:
         )
 
     def _run_proxygraphics(self, params, log, progress):
-        return proxybatch.run(
-            params["src"], params["dst"], params["accore"], recursive=params["recursive"],
-            overwrite=params["overwrite"], timeout=params["timeout"],
-            stop_event=self.stop_event, progress=progress, log=log,
-        )
+        return gui_tasks.run_proxygraphics(params, log, progress, self.stop_event)
 
     def _run_extract(self, params, log, progress):
         return textbatch.run_extract(
@@ -1343,18 +1335,7 @@ class App:
         return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
 
     def _render_proxygraphics(self, result):
-        if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
-            state, verdict = "warning", "沒有找到 DWG"
-        else:
-            state, verdict = classify_outcome(result)
-        lines = [
-            f"DWG：{result.get('dwg', 0)}　成功：{result.get('ok', 0)}　"
-            f"失敗：{result.get('failed', 0)}　略過：{result.get('skipped', 0)}",
-            "結果：logs/proxygraphics_results.csv",
-        ]
-        if result.get("fatal"):
-            lines.append(f"錯誤：{result['fatal']}")
-        return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
+        return self._show_rendered(gui_tasks.render_proxygraphics(result))
 
     def _render_text_result(self, result, detail_line, result_path):
         if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):

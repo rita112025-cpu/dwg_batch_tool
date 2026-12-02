@@ -325,3 +325,56 @@ def test_render_layerstd_states():
     failed = gui_tasks.render_layerstd(dict(dwg=0, fatal="boom"))
     assert failed.state == "failed" and "錯誤：boom" in failed.body
     assert gui_tasks.render_layerstd(dict(dwg=1, ok=0, failed=1, failed_files=["a.dxf: FAILED"])).state == "failed"
+
+
+# ---------- AutoCAD precondition + Revit proxy graphics ----------
+import proxybatch  # noqa: E402
+
+_PG_OPTS = dict(accore="acc.exe", recursive=True, overwrite=False, timeout=300)
+
+
+def test_require_accore():
+    gui_tasks.require_accore(True, "處理 DWG")                  # no error
+    with pytest.raises(TaskError) as e:
+        gui_tasks.require_accore(False, "處理 DWG")
+    assert e.value.title == "無法處理 DWG"
+    assert e.value.message == "找不到可用的 accoreconsole；請先完成環境設定並重新檢查。"
+
+
+def test_prepare_proxygraphics_builds_params(tmp_path):
+    (tmp_path / "in").mkdir()
+    p = gui_tasks.prepare_proxygraphics(True, str(tmp_path / "in"), str(tmp_path / "out"), **_PG_OPTS)
+    assert p == dict(src=str(tmp_path / "in"), dst=str(tmp_path / "out"), **_PG_OPTS)
+
+
+def test_prepare_proxygraphics_checks_autocad_before_folders(tmp_path):
+    with pytest.raises(TaskError) as e:                         # both wrong: the AutoCAD error wins
+        gui_tasks.prepare_proxygraphics(False, str(tmp_path / "gone"), "o", **_PG_OPTS)
+    assert e.value.title == "無法設定代理圖形"
+    with pytest.raises(TaskError) as e:
+        gui_tasks.prepare_proxygraphics(True, str(tmp_path / "gone"), "o", **_PG_OPTS)
+    assert e.value.title == "路徑錯誤"
+
+
+def test_run_proxygraphics_forwards_every_parameter(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(proxybatch, "run", lambda *a, **k: seen.update(args=a, kwargs=k) or dict(dwg=1))
+    params = dict(src="s", dst="d", **_PG_OPTS)
+    prog, log, ev = object(), object(), object()
+    assert gui_tasks.run_proxygraphics(params, log, prog, ev) == dict(dwg=1)
+    assert seen["args"] == ("s", "d", "acc.exe")
+    assert seen["kwargs"] == dict(recursive=True, overwrite=False, timeout=300, stop_event=ev, progress=prog, log=log)
+
+
+def test_render_proxygraphics_states():
+    ok = gui_tasks.render_proxygraphics(dict(dwg=2, ok=2, failed=0, skipped=0))
+    assert (ok.state, ok.verdict) == ("success", "全部完成")
+    assert ok.body == "DWG：2　成功：2　失敗：0　略過：0\n結果：logs/proxygraphics_results.csv"
+    assert (ok.status_line, ok.log) == (None, None)
+    empty = gui_tasks.render_proxygraphics(dict(dwg=0))
+    assert (empty.state, empty.verdict) == ("warning", "沒有找到 DWG")
+    assert gui_tasks.render_proxygraphics(dict(dwg=0, stopped=True)).state == "warning"
+    fatal = gui_tasks.render_proxygraphics(dict(dwg=0, fatal="boom"))
+    assert fatal.state == "failed" and "錯誤：boom" in fatal.body
+    bad = gui_tasks.render_proxygraphics(dict(dwg=1, ok=0, failed=1, failed_files=["a.dwg: FAILED"]))
+    assert bad.state == "failed" and "失敗檔案：" in bad.body
