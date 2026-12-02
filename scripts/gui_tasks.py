@@ -7,6 +7,7 @@ from collections import namedtuple
 from pathlib import Path
 
 import dwg_version
+import pipeline
 from gui_model import TaskError
 
 # state/verdict/body feed the result banner; status_line is the scan-label text ("" = clear it);
@@ -14,12 +15,39 @@ from gui_model import TaskError
 Rendered = namedtuple("Rendered", "state verdict body status_line log")
 
 
+def _require_input_dir(src):
+    """Strip and check the input folder. Path("").is_dir() is True (it means "."), so test empty first."""
+    src = (src or "").strip()
+    if not src or not Path(src).is_dir():
+        raise TaskError("輸入資料夾不存在", src or "請選擇輸入資料夾")
+    return src
+
+
+# ---------- folder scan ----------
+def prepare_scan(src, recursive):
+    return dict(input_dir=_require_input_dir(src), recursive=recursive)
+
+
+def run_scan(params):
+    return pipeline.scan(params["input_dir"], params["recursive"])
+
+
+def render_scan(result):
+    if result.get("fatal"):
+        return Rendered("failed", "掃描失敗", f"錯誤：{result['fatal']}", "", None)
+    status_line = (
+        f"找到 DWG：{result['dwg']}｜DXF：{result['dxf']}｜總容量：{pipeline.fmt_size(result['size'])}｜"
+        f"資料夾：{result['folders']}｜中文檔名：{result['chinese']}｜空白路徑：{result['spaces']}｜"
+        f"重複檔名：{result['duplicates']}")
+    total = result["dwg"] + result["dxf"]
+    body = f"檔案：{total}　DWG：{result['dwg']}　DXF：{result['dxf']}　資料夾：{result['folders']}"
+    return Rendered("success", "掃描完成", body, status_line, ("INFO", status_line))
+
+
 # ---------- DWG / DWT version table ----------
 def prepare_versions(src, dst, recursive):
     """Validate the version-table inputs and build the run parameters, or raise TaskError."""
-    src, dst = (src or "").strip(), (dst or "").strip()
-    if not src or not Path(src).is_dir():  # Path("").is_dir() is True (it means "."), so test empty first
-        raise TaskError("輸入資料夾不存在", src or "請選擇輸入資料夾")
+    src, dst = _require_input_dir(src), (dst or "").strip()
     if not dst:
         raise TaskError("請指定輸出資料夾", "")
     return dict(input_dir=src, output_dir=dst, recursive=recursive)

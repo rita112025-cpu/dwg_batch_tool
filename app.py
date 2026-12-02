@@ -1092,10 +1092,7 @@ class App:
 
     # ---- prepare: read and validate the current widgets, or raise TaskError ----
     def _prepare_scan(self):
-        src = self.v_in.get().strip()
-        if not Path(src).is_dir():
-            raise TaskError("輸入資料夾不存在", src or "請選擇輸入資料夾")
-        return dict(input_dir=src, recursive=self.opts["recursive"].get())
+        return gui_tasks.prepare_scan(self.v_in.get(), self.opts["recursive"].get())
 
     def _prepare_versions(self):
         return gui_tasks.prepare_versions(self.v_in.get(), self.v_out.get(), self.opts["recursive"].get())
@@ -1264,7 +1261,7 @@ class App:
 
     # ---- run: called on the worker thread; never touches tkinter ----
     def _run_scan(self, params, log, progress):
-        return pipeline.scan(params["input_dir"], params["recursive"])
+        return gui_tasks.run_scan(params)
 
     def _run_versions(self, params, log, progress):
         return gui_tasks.run_versions(params)
@@ -1364,25 +1361,18 @@ class App:
             shown += f"\n  ... 另有 {len(items) - 8} 個（見 errors.log）"
         return f"\n\n失敗檔案：\n{shown}"
 
-    def _render_scan(self, result):
-        if result.get("fatal"):
-            self.v_scan.set("")
-            return "failed", "掃描失敗", f"錯誤：{result['fatal']}"
-        self.v_scan.set(
-            f"找到 DWG：{result['dwg']}｜DXF：{result['dxf']}｜總容量：{pipeline.fmt_size(result['size'])}｜"
-            f"資料夾：{result['folders']}｜中文檔名：{result['chinese']}｜空白路徑：{result['spaces']}｜"
-            f"重複檔名：{result['duplicates']}")
-        self._log("INFO", self.v_scan.get())
-        total = result["dwg"] + result["dxf"]
-        return "success", "掃描完成", (
-            f"檔案：{total}　DWG：{result['dwg']}　DXF：{result['dxf']}　資料夾：{result['folders']}")
-
-    def _render_versions(self, result):
-        out = gui_tasks.render_versions(result)
+    def _show_rendered(self, out):
+        """Apply a gui_tasks.Rendered: status label + log entry; returns (state, verdict, body)."""
         self.v_scan.set(out.status_line)
         if out.log:
             self._log(*out.log)
         return out.state, out.verdict, out.body
+
+    def _render_scan(self, result):
+        return self._show_rendered(gui_tasks.render_scan(result))
+
+    def _render_versions(self, result):
+        return self._show_rendered(gui_tasks.render_versions(result))
 
     def _render_fontfix(self, result):
         if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
