@@ -3,12 +3,14 @@
 Each flow is plain functions so it can be tested anywhere. app.py keeps the widgets: it reads
 the current values, calls these, then shows ``Rendered`` (banner, status line, log entry).
 """
+import re
 from collections import namedtuple
 from pathlib import Path
 
 import dwg_version
 import dwgdiff
 import fontfix
+import layerstd
 import pipeline
 from gui_model import TaskError, classify_outcome, friendly_failure
 
@@ -164,6 +166,54 @@ def render_diff(result):
         f"失敗：{result.get('failed', 0)}",
         f"新增：{result.get('added', 0)}　刪除：{result.get('removed', 0)}　修改：{result.get('modified', 0)}",
         "結果：dwgdiff/diff_summary.csv、dwgdiff/diff_details.csv",
+    ]
+    if result.get("fatal"):
+        lines.append(f"錯誤：{result['fatal']}")
+    return Rendered(state, verdict, "\n".join(lines) + failed_files_block(result.get("failed_files")), None, None)
+
+
+# ---------- shared folder check (tasks that read a folder and write a copy elsewhere) ----------
+def check_folders(src, dst):
+    """Strip and validate an input/output folder pair, or raise TaskError."""
+    src, dst = (src or "").strip(), (dst or "").strip()
+    problem = fontfix.directory_problem(src, dst)
+    if problem:
+        raise TaskError("路徑錯誤", problem)
+    return src, dst
+
+
+# ---------- layer-standard check ----------
+def prepare_layerstd(src, dst, standard, *, accore, recursive, overwrite, timeout):
+    """Folders are checked first, then the standard file is loaded once to validate it."""
+    src, dst = check_folders(src, dst)
+    standard = (standard or "").strip()
+    try:
+        layerstd.load_standard(standard)
+    except (OSError, ValueError, re.error) as exc:
+        raise TaskError("圖層標準檔", str(exc)) from None
+    return dict(src=src, dst=dst, standard=standard, accore=accore, recursive=recursive,
+                overwrite=overwrite, timeout=timeout)
+
+
+def run_layerstd(params, log, progress, stop_event):
+    return layerstd.run(
+        params["src"], params["dst"], params["standard"], params["accore"],
+        recursive=params["recursive"], overwrite=params["overwrite"], timeout=params["timeout"],
+        stop_event=stop_event, progress=progress, log=log,
+    )
+
+
+def render_layerstd(result):
+    if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
+        state, verdict = "warning", "沒有找到 DWG / DXF"
+    else:
+        state, verdict = classify_outcome(result)
+        if state == "success" and result.get("violations"):
+            state, verdict = "warning", "檢查完成，有圖層不符合標準"
+    lines = [
+        f"檔案：{result.get('dwg', 0)}　已檢查：{result.get('ok', 0)}　失敗：{result.get('failed', 0)}",
+        f"違規：{result.get('violations', 0)}（錯誤 {result.get('errors', 0)}）",
+        "報告：layer_check/layer_check_report.html",
     ]
     if result.get("fatal"):
         lines.append(f"錯誤：{result['fatal']}")

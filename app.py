@@ -2,7 +2,6 @@
 import json
 import os
 import queue
-import re
 import sys
 import threading
 import tkinter as tk
@@ -1075,12 +1074,7 @@ class App:
         return None
 
     def _text_folders(self):
-        src = self.v_in.get().strip()
-        dst = self.v_out.get().strip()
-        problem = fontfix.directory_problem(src, dst)
-        if problem:
-            raise TaskError("路徑錯誤", problem)
-        return src, dst
+        return gui_tasks.check_folders(self.v_in.get(), self.v_out.get())
 
     def _replace_color(self):
         if not self.v_rp_recolor.get():
@@ -1197,17 +1191,10 @@ class App:
             include_paper=self.v_df_paper.get(), timeout=int(self.cfg.get("timeout_seconds", 300)))
 
     def _prepare_layerstd(self):
-        src, dst = self._text_folders()
-        standard = self.v_ls_standard.get().strip()
-        try:
-            layerstd.load_standard(standard)
-        except (OSError, ValueError, re.error) as exc:
-            raise TaskError("圖層標準檔", str(exc)) from None
-        return dict(
-            src=src, dst=dst, standard=standard, accore=self._accore(),
+        return gui_tasks.prepare_layerstd(
+            self.v_in.get(), self.v_out.get(), self.v_ls_standard.get(), accore=self._accore(),
             recursive=self.opts["recursive"].get(), overwrite=self.v_ls_overwrite.get(),
-            timeout=int(self.cfg.get("timeout_seconds", 300)),
-        )
+            timeout=int(self.cfg.get("timeout_seconds", 300)))
 
     def _prepare_tb_read(self):
         self._require_accore("匯出圖框屬性")
@@ -1298,11 +1285,7 @@ class App:
         return gui_tasks.run_diff(params, log, progress, self.stop_event)
 
     def _run_layerstd(self, params, log, progress):
-        return layerstd.run(
-            params["src"], params["dst"], params["standard"], params["accore"],
-            recursive=params["recursive"], overwrite=params["overwrite"], timeout=params["timeout"],
-            stop_event=self.stop_event, progress=progress, log=log,
-        )
+        return gui_tasks.run_layerstd(params, log, progress, self.stop_event)
 
     def _run_tb_read(self, params, log, progress):
         return titleblock_batch.run_read(
@@ -1439,20 +1422,7 @@ class App:
         return self._show_rendered(gui_tasks.render_diff(result))
 
     def _render_layerstd(self, result):
-        if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
-            state, verdict = "warning", "沒有找到 DWG / DXF"
-        else:
-            state, verdict = classify_outcome(result)
-            if state == "success" and result.get("violations"):
-                state, verdict = "warning", "檢查完成，有圖層不符合標準"
-        lines = [
-            f"檔案：{result.get('dwg', 0)}　已檢查：{result.get('ok', 0)}　失敗：{result.get('failed', 0)}",
-            f"違規：{result.get('violations', 0)}（錯誤 {result.get('errors', 0)}）",
-            "報告：layer_check/layer_check_report.html",
-        ]
-        if result.get("fatal"):
-            lines.append(f"錯誤：{result['fatal']}")
-        return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
+        return self._show_rendered(gui_tasks.render_layerstd(result))
 
     def _render_tb_read(self, result):
         if result.get("csv"):
