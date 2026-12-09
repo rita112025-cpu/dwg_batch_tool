@@ -50,13 +50,21 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
     store = Store(temporary)
     summary = dict(total=len(files), ok=0, failed=0, skipped=0, warnings=0, failed_files=[], stopped=False, fatal='', dwg=0, dxf=0, keyword_hits=0, unique_objects=0, suspect_texts=0)
     log = log or (lambda level, msg: None)
+    staging = None
+    keep_staging = False
+
+    def check_stopped() -> None:
+        if stop_event is not None and stop_event.is_set():
+            raise _AnalysisStopped()
+
     try:
+        check_stopped()
+        staging = Path(tempfile.mkdtemp(prefix='.publish_', dir=out))
         for i, path in enumerate(files, 1):
-            if stop_event is not None and stop_event.is_set():
-                summary['stopped'] = True
-                break
+            check_stopped()
             kind = routes.get(path.suffix.lower(), 'unsupported')
             if progress: progress(kind.upper(), i, len(files), str(path))
+            check_stopped()
             status, error, hash_before = 'OK', '', ''
             store.db.execute('SAVEPOINT file_parse')
             try:
@@ -66,7 +74,7 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
                         header = next(csv.reader(f), [])
                     if {'clash_id', 'clash_name', 'object_a', 'object_b', 'status'} <= set(header): kind = 'navisworks'
                 if kind == 'cad':
-                    status = _parse_cad(path, store, cfg, out, stop_event)
+                    status = _parse_cad(path, store, cfg, staging / 'new', stop_event)
                     summary[path.suffix.lower()[1:]] += 1
                 elif kind == 'unsupported':
                     raise UnsupportedFormat(f'Unsupported format: {path.suffix}')
@@ -77,6 +85,7 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
                 else: summary['warnings'] += 1
             except Exception as exc:
                 store.db.execute('ROLLBACK TO file_parse')
+                check_stopped()
                 status = 'SKIPPED_DEPENDENCY' if isinstance(exc, ImportError) else ('UNSUPPORTED_FORMAT' if isinstance(exc, UnsupportedFormat) else 'FAILED')
                 error = f'{type(exc).__name__}: {exc}'
                 if isinstance(exc, ImportError): error += '; install the parser dependency listed in requirements.txt / requirements-ifc.txt'
@@ -89,38 +98,54 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
             store.add('project_files', evidence(path, path.suffix.lstrip('.').upper(), file_id=__import__('hashlib').sha256(str(path).encode()).hexdigest(), file_hash=hash_before, parsed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), status=status, error=error, **revisions.get(path, {})))
             store.db.commit()
             log('OK' if status == 'OK' else 'WARN', f'{path.name}: {status} {error}')
+        check_stopped()
         summary['keyword_hits'] = store.db.execute("SELECT count(*) FROM exports WHERE report IN ('cad/scada_hits.csv', 'pdf/pdf_hits.csv')").fetchone()[0]
         summary['unique_objects'] = store.db.execute("SELECT count(*) FROM exports WHERE report='cad/object_hits.csv'").fetchone()[0]
         cross_reference.run(store, cfg, str(Path(compare).resolve()) if compare else None)
         if compare:
             from analyze_excel import compare as compare_boq
             old_path = str(Path(compare).resolve())
+            candidates = [r for r in store.rows('project_files')
+                          if Path(r['source_file']).suffix.lower() in {'.csv', '.xlsx', '.xlsm', '.pdf'}
+                          or r['source_file'] == old_path]
+            if any(r['status'] != 'OK' for r in candidates):
+                raise ValueError('BOQ revision comparison unavailable: a BOQ source did not parse successfully')
             old, new = [], []
             for row in store.rows('boq_items'):
                 (old if row['source_file'] == old_path else new).append(row)
-            if len({r['source_file'] for r in new}) > 1:
+            if not old or not new:
+                raise ValueError('BOQ revision comparison requires parsed BOQ rows from both old and new sources')
+            if len({r['source_file'] for r in new}) != 1:
                 raise ValueError('BOQ revision comparison requires exactly one new BOQ source; select that file explicitly')
             for row in compare_boq(old, new): store.report('excel/boq_compare.csv', row)
         store.db.commit()
-        staging = Path(tempfile.mkdtemp(prefix='.publish_', dir=out))
-        keep_staging = False
         try:
             store.export(staging / 'new')
             _empty_reports(staging / 'new', store)
+            check_stopped()
             store.db.close()
             _publish(staging, out, Path(temporary), dbdir / 'project.db')
         except _RollbackIncomplete:
             keep_staging = True   # originals still sit in staging/old; do not delete them
             raise
-        finally:
-            if not keep_staging: shutil.rmtree(staging, ignore_errors=True)
+    except _AnalysisStopped:
+        summary['stopped'] = True
+        store.db.close()
+        Path(temporary).unlink(missing_ok=True)
     except BaseException:
         store.db.close()
         Path(temporary).unlink(missing_ok=True)
         raise
+    finally:
+        if staging is not None and not keep_staging:
+            shutil.rmtree(staging, ignore_errors=True)
     summary.update(elapsed=time.time()-start, exit_code=int(bool(summary['failed'] or summary['warnings'] or summary['stopped'])))
     log('WARN' if summary['exit_code'] else 'OK', 'Completed with warnings' if summary['exit_code'] else 'Completed')
     return summary
+
+
+class _AnalysisStopped(Exception):
+    pass
 
 
 class _RollbackIncomplete(RuntimeError):
