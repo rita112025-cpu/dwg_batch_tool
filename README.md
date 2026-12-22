@@ -77,6 +77,8 @@ app.bat            （或 .venv\Scripts\python app.py）
 tkinter 介面：選輸入/輸出資料夾、勾選處理選項、編輯關鍵字（「儲存設定」才寫入 config.json）、掃描、開始/停止、進度條、Log、結果摘要與開啟結果檔案按鈕。
 處理在背景 thread 執行，UI 只透過 Queue 更新；「停止」只會終止本程式自己啟動的 accoreconsole。
 GUI log 寫入 `output\logs\gui.log`。掃描不會執行 AutoCAD、不修改任何檔案。
+
+每次執行前，上一次的紀錄會整組移到 `logs\history\<任務>_<上次結束時間>\`；固定檔名永遠是最新一次的結果。適用於缺字體修復、文字擷取、文字取代、自動分圖層、Revit 代理圖形與圖框屬性匯出／寫回。程式不會自動刪除 `history`。若上一次的紀錄正被 Excel 等程式鎖定，任務會停止並回報，不會處理圖檔。
 「產生 CSV」控制 analyze 的 CSV；`scada_hits.csv` 只要勾選「SCADA 關鍵字搜尋」就會產生。
 
 ### 同時處理數（並行）
