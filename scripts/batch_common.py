@@ -19,42 +19,52 @@ def log_line(handle, message):
     handle.flush()
 
 
+def move_to_history(folder, names, history, label):
+    """Move the existing ``names`` in ``folder`` to a new ``history/<label>_<time last written>/``.
+
+    All or nothing: when one cannot be moved, those already moved are put back and OSError is
+    raised. Returns the new folder, or None when none of ``names`` exists.
+    """
+    folder, history = Path(folder), Path(history)
+    present = [name for name in names if (folder / name).exists()]
+    if not present:
+        return None
+    written = datetime.datetime.fromtimestamp((folder / present[0]).stat().st_mtime)
+    base = history / f"{label}_{written:%Y%m%d_%H%M%S}"
+    history.mkdir(parents=True, exist_ok=True)
+    target, number = base, 1
+    while True:
+        try:
+            target.mkdir()
+            break
+        except FileExistsError:
+            number += 1
+            target = base.with_name(f"{base.name}_{number}")
+    moved = []
+    try:
+        for name in present:
+            os.rename(folder / name, target / name)
+            moved.append(name)
+    except OSError:
+        for name in reversed(moved):
+            os.rename(target / name, folder / name)
+        target.rmdir()
+        raise
+    return target
+
+
 def archive_previous(logs, stem, extra=()):
     """Move the previous run's records to ``logs/history/<stem>_<time it ended>/``.
 
     Call it before opening ``<stem>.log``, ``<stem>_results.csv`` and ``<stem>_results.jsonl``
     for writing; ``extra`` names further files or folders of the same task. The fixed names
-    then always hold the latest run and nothing is overwritten or deleted. When one record
-    cannot be moved (open in Excel), those already moved are put back and OSError is raised,
-    so the caller stops before touching any of them. Returns the folder, or None on a first run.
+    then always hold the latest run and nothing is overwritten or deleted. A record that is
+    open in Excel raises OSError, so the caller stops before touching any of them.
+    Returns the folder, or None on a first run.
     """
     logs = Path(logs)
     names = [f"{stem}.log", f"{stem}_results.csv", f"{stem}_results.jsonl", *extra]
-    present = [name for name in names if (logs / name).exists()]
-    if not present:
-        return None
-    ended = datetime.datetime.fromtimestamp((logs / present[0]).stat().st_mtime)
-    base = logs / "history" / f"{stem}_{ended:%Y%m%d_%H%M%S}"
-    base.parent.mkdir(parents=True, exist_ok=True)
-    folder, number = base, 1
-    while True:
-        try:
-            folder.mkdir()
-            break
-        except FileExistsError:
-            number += 1
-            folder = base.with_name(f"{base.name}_{number}")
-    moved = []
-    try:
-        for name in present:
-            os.rename(logs / name, folder / name)
-            moved.append(name)
-    except OSError:
-        for name in reversed(moved):
-            os.rename(folder / name, logs / name)
-        folder.rmdir()
-        raise
-    return folder
+    return move_to_history(logs, names, logs / "history", stem)
 
 
 def publish_dwg(job):
