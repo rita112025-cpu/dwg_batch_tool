@@ -393,9 +393,9 @@ def run(
                     pos += 1
 
         parallel.run_groups(parallel.split(todo, workers), _run_group)
-        if not summary["stopped"]:
-            for job in pending_skips:
-                emit(job["rec"])
+        # Also after a stop: a skipped or unreadable source must not vanish from the records.
+        for job in pending_skips:
+            emit(job["rec"])
     except Exception as exc:  # noqa: BLE001
         summary["fatal"] = f"{type(exc).__name__}: {exc}"
         log_error({"output_dir": str(dst_root)}, f"fontfix crashed: {summary['fatal']}")

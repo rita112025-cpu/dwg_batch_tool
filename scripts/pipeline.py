@@ -15,6 +15,20 @@ DEFAULT_OPTS = dict(recursive=True, convert=True, analyze=True, scada=True,
                     csv=True, json=True, overwrite=False)
 
 
+class _ConversionStopped(Exception):
+    """The user stopped while this DWG was being converted; it is unfinished, not failed."""
+
+
+def _stopped_dir(out):
+    """A new folder for the partial result of a stopped run."""
+    base = out / f"stopped_{datetime.datetime.now():%Y%m%d_%H%M%S}"
+    folder, n = base, 1
+    while folder.exists():
+        n += 1
+        folder = base.with_name(f"{base.name}_{n}")
+    return folder
+
+
 def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, compare=None):
     """Independent mixed-format entrypoint; legacy CAD entrypoint remains compatible."""
     import csv
@@ -75,6 +89,10 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
                 if digest(path) != hash_before: raise RuntimeError('Source hash changed during analysis')
                 if status == 'OK': summary['ok'] += 1
                 else: summary['warnings'] += 1
+            except _ConversionStopped:
+                store.db.execute('ROLLBACK TO file_parse')
+                status, error = 'STOPPED', 'stopped by user'
+                summary['stopped'] = True
             except Exception as exc:
                 store.db.execute('ROLLBACK TO file_parse')
                 status = 'SKIPPED_DEPENDENCY' if isinstance(exc, ImportError) else ('UNSUPPORTED_FORMAT' if isinstance(exc, UnsupportedFormat) else 'FAILED')
@@ -89,6 +107,7 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
             store.add('project_files', evidence(path, path.suffix.lstrip('.').upper(), file_id=__import__('hashlib').sha256(str(path).encode()).hexdigest(), file_hash=hash_before, parsed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), status=status, error=error, **revisions.get(path, {})))
             store.db.commit()
             log('OK' if status == 'OK' else 'WARN', f'{path.name}: {status} {error}')
+            if summary['stopped']: break
         summary['keyword_hits'] = store.db.execute("SELECT count(*) FROM exports WHERE report IN ('cad/scada_hits.csv', 'pdf/pdf_hits.csv')").fetchone()[0]
         summary['unique_objects'] = store.db.execute("SELECT count(*) FROM exports WHERE report='cad/object_hits.csv'").fetchone()[0]
         cross_reference.run(store, cfg, str(Path(compare).resolve()) if compare else None)
@@ -102,13 +121,19 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
                 raise ValueError('BOQ revision comparison requires exactly one new BOQ source; select that file explicitly')
             for row in compare_boq(old, new): store.report('excel/boq_compare.csv', row)
         store.db.commit()
+        target = out
+        if summary['stopped'] and (dbdir / 'project.db').exists():
+            # Never replace an earlier result with the partial one of a stopped run.
+            target = _stopped_dir(out)
+            summary['partial_dir'] = str(target)
+            log('WARN', f'已停止：先前的報表與 project.db 未變更，這次的部分結果另存於 {target}')
         staging = Path(tempfile.mkdtemp(prefix='.publish_', dir=out))
         keep_staging = False
         try:
             store.export(staging / 'new')
             _empty_reports(staging / 'new', store)
             store.db.close()
-            _publish(staging, out, Path(temporary), dbdir / 'project.db')
+            _publish(staging, target, Path(temporary), target / 'database' / 'project.db')
         except _RollbackIncomplete:
             keep_staging = True   # originals still sit in staging/old; do not delete them
             raise
@@ -186,6 +211,7 @@ def _parse_cad(path, store, cfg, out, stop_event):
         target = out / 'cad' / 'dxf' / (path.stem + '_' + token + '.dxf')
         result = convert(path, target, cfg['accoreconsole'], cfg, overwrite=True, stop_event=stop_event, keep_doc=True)
         doc = result.pop('doc', None)
+        if result['status'] == 'STOPPED': raise _ConversionStopped
         if result['status'] != 'DXF_VALID': raise RuntimeError(str(result))
     if doc is None:
         doc = ezdxf.readfile(target)
