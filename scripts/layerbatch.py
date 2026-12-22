@@ -20,7 +20,7 @@ import accore_launch  # noqa: E402
 import fontfix  # noqa: E402
 import layerclass  # noqa: E402
 from common import log_error  # noqa: E402
-from batch_common import log_line as _log_line, publish_dwg as _publish  # noqa: E402
+from batch_common import archive_previous, log_line as _log_line, publish_dwg as _publish  # noqa: E402
 from convert_single import copy_hashed as _copy_bytes  # noqa: E402
 from convert_single import safe_tmpdir, sha256  # noqa: E402
 
@@ -207,6 +207,7 @@ def run(
     logs = dst_root / "logs"
     try:
         logs.mkdir(parents=True, exist_ok=True)
+        archive_previous(logs, "layerclass", ("layerclass_moves.csv", "layerclass"))
         text_log = (logs / "layerclass.log").open("w", encoding="utf-8")
         csv_file = (logs / "layerclass_results.csv").open("w", newline="", encoding="utf-8-sig")
         jsonl_file = (logs / "layerclass_results.jsonl").open("w", encoding="utf-8")

@@ -29,7 +29,7 @@ import accore_launch  # noqa: E402
 import fontfix  # noqa: E402
 import parallel  # noqa: E402
 from common import log_error  # noqa: E402
-from batch_common import log_line as _log_line  # noqa: E402
+from batch_common import archive_previous, log_line as _log_line  # noqa: E402
 from convert_single import copy_hashed as _copy_bytes  # noqa: E402
 from convert_single import publish_dxf, safe_tmpdir, sha256  # noqa: E402
 
@@ -200,6 +200,7 @@ def run(
         probe = logs / ".write_test"
         probe.write_text("x", encoding="utf-8")
         probe.unlink()
+        archive_previous(logs, "fontfix")
     except OSError as exc:
         summary["fatal"] = f"輸出資料夾無法寫入：{exc}"
         return summary
