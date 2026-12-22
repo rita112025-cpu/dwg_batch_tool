@@ -19,6 +19,10 @@ def number(value):
     return float(pd.to_numeric(s))
 
 
+def cell_text(value):
+    return '' if value is None else str(value).strip()
+
+
 def header_key(value):
     return re.sub(r'[\s._-]+', '', str(value or '')).casefold()
 
@@ -59,13 +63,32 @@ def parse(path, store, cfg):
             data = {k: values[i] if i < len(values) and values[i] is not None else '' for i, k in enumerate(headers) if k}
             if not any(data.get(k) for k in ('item_no', 'description', 'model')):
                 continue
+            warnings = []
+            data['quantity_text'] = cell_text(data.get('quantity'))
             for k in ('quantity', 'unit_price', 'amount'):
+                text = cell_text(data.get(k))
                 data[k] = number(data.get(k))
+                if text and data[k] == '':
+                    data[k + '_text'] = text   # keep what the cell said; never guess a number
+                    warnings.append(f'{k} is not a plain number: {text!r}')
+            data['parse_warnings_json'] = json.dumps(warnings, ensure_ascii=False)
             store.add('boq_items', evidence(path, 'Excel', f'{sheet}!row:{rowno}', sheet=sheet, row_number=rowno, **data), 'excel/boq_items.csv')
             count += 1
         store.report('excel/excel_sheets.csv', evidence(path, 'Excel', sheet, sheet=sheet, header_row=head+1, is_boq=boq, items=count))
         store.report('excel/boq_summary.csv', evidence(path, 'Excel', sheet, sheet=sheet, items=count))
     return 'OK'
+
+
+COMPARED = [('quantity', 'QUANTITY_CHANGED'), ('unit', 'UNIT_CHANGED'), ('description', 'DESCRIPTION_CHANGED'),
+            ('specification', 'SPECIFICATION_CHANGED'), ('unit_price', 'PRICE_CHANGED'), ('amount', 'PRICE_CHANGED')]
+
+
+def comparable(row, field):
+    """Parsed value, or the original cell text when it was not a plain number ('1式')."""
+    value = row.get(field)
+    if value is None or value == '':
+        value = row.get(field + '_text')
+    return '' if value is None else value.strip() if isinstance(value, str) else value
 
 
 def compare(old, new):
@@ -85,8 +108,8 @@ def compare(old, new):
         else:
             x, y = left[0], right[0]
             status = []
-            for field, label in [('quantity','QUANTITY_CHANGED'), ('description','DESCRIPTION_CHANGED'), ('unit_price','PRICE_CHANGED'), ('amount','PRICE_CHANGED')]:
-                if x.get(field, '') != y.get(field, '') and label not in status: status.append(label)
+            for field, label in COMPARED:
+                if comparable(x, field) != comparable(y, field) and label not in status: status.append(label)
             status = status or ['UNCHANGED']
         yield dict(key=json.dumps(k), result='|'.join(status), evidence_a=json.dumps(left, ensure_ascii=False), evidence_b=json.dumps(right, ensure_ascii=False), evidence_level='DERIVED', source_type='Excel', source_file='|'.join(sorted({r['source_file'] for r in left+right})), source_location='explicit revision comparison')
 

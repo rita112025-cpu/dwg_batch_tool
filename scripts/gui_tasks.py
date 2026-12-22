@@ -117,6 +117,8 @@ def render_analysis(result):
         f"失敗：{result.get('failed', 0)}　略過：{result.get('skipped', 0)}　"
         f"警告：{result.get('warnings', 0)}",
     ]
+    if result.get("partial_dir"):
+        lines.append(f"先前的報表與 project.db 未變更；這次的部分結果：{result['partial_dir']}")
     if result.get("fatal"):
         lines.append(f"錯誤：{result['fatal']}")
     return Rendered(state, verdict, "\n".join(lines) + failed_files_block(result.get("failed_files")), None, None)

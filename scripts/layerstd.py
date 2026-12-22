@@ -26,6 +26,7 @@ import datetime
 import fnmatch
 import html
 import json
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -521,9 +522,33 @@ def _empty_summary():
                 reports={}, results=[])
 
 
+SOURCES_FILE = "dxf_sources.json"
+
+
+def _load_sources(path):
+    """{relative DXF path: SHA-256 of the DWG it was converted from}; {} when missing or unreadable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_sources(path, sources):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(sources, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(temp, path)
+
+
 def _convert_dwgs(dwgs, input_dir, out_dir, accore, overwrite, timeout, stop_event, log):
-    """Convert DWGs to DXF under ``out_dir/dxf``. Returns {dwg: (dxf or None, error)}."""
+    """Convert DWGs to DXF under ``out_dir/dxf``. Returns {dwg: (dxf or None, error)}.
+
+    An existing DXF is reused only when ``dxf_sources.json`` says it came from a DWG with the
+    same SHA-256. Timestamps are not used: a restored or copied DWG can be older than the DXF.
+    """
     import convert_batch
+    from convert_single import sha256
 
     root = Path(input_dir)
     items = []
@@ -535,19 +560,45 @@ def _convert_dwgs(dwgs, input_dir, out_dir, accore, overwrite, timeout, stop_eve
         items.append((dwg, out_dir / "dxf" / rel.with_suffix(".dxf")))
     if not str(accore or "").strip() or not Path(accore).is_file():
         return {dwg: (None, "找不到 accoreconsole.exe，無法轉換 DWG") for dwg, _dxf in items}
-    log("INFO", f"轉換 {len(items)} 個 DWG 為 DXF…")
-    records = convert_batch.convert_many(items, accore, {"output_dir": str(out_dir)}, timeout=timeout,
-                                         overwrite=overwrite, stop_event=stop_event)
-    by_source = {str(r["source"]): r for r in records}
-    result = {}
+    sources_path = out_dir / SOURCES_FILE
+    sources = _load_sources(sources_path)
+    result, todo, hashes = {}, [], {}
     for dwg, dxf in items:
+        if stop_event is not None and stop_event.is_set():
+            result[dwg] = (None, "STOPPED")
+            continue
+        key = dxf.relative_to(out_dir).as_posix()
+        try:
+            hashes[key] = sha256(dwg)
+        except OSError as exc:
+            result[dwg] = (None, f"無法讀取來源：{exc}")
+            continue
+        if not overwrite and dxf.is_file() and sources.get(key) == hashes[key]:
+            result[dwg] = (dxf, "")
+        else:
+            todo.append((dwg, dxf))
+            sources.pop(key, None)  # unknown until this conversion succeeds
+    reused = sum(1 for dxf, _error in result.values() if dxf is not None)
+    if reused:
+        log("INFO", f"沿用 {reused} 個既有 DXF（DWG 內容未變更）")
+    if not todo:
+        return result
+    _save_sources(sources_path, sources)
+    log("INFO", f"轉換 {len(todo)} 個 DWG 為 DXF…")
+    records = convert_batch.convert_many(todo, accore, {"output_dir": str(out_dir)}, timeout=timeout,
+                                         overwrite=True, stop_event=stop_event)
+    by_source = {str(r["source"]): r for r in records}
+    for dwg, dxf in todo:
         rec = by_source.get(str(dwg))
         if rec is None or rec["status"] == "STOPPED":
             result[dwg] = (None, "STOPPED")
-        elif rec["status"] in ("DXF_VALID", "SKIPPED_EXISTS"):
+        elif rec["status"] == "DXF_VALID":
             result[dwg] = (dxf, "")
+            key = dxf.relative_to(out_dir).as_posix()
+            sources[key] = hashes[key]
         else:
             result[dwg] = (None, f"{rec['status']} {rec.get('error', '')}".strip())
+    _save_sources(sources_path, sources)
     return result
 
 

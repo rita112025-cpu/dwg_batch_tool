@@ -340,7 +340,10 @@ def convert_many(items, accore, cfg, timeout=300, overwrite=False, stop_event=No
             for d in pending_moves:
                 finalize(*d, deferred, retries=40)
             if stopped:
-                return group[pos] if pos < len(group) else None
+                if pos >= len(group):
+                    return None
+                _rm(group[pos]["tmp_path"])  # the half-written DXF of the interrupted drawing
+                return group[pos]
             if consumed < len(chunk) and fail_msg:
                 bad = chunk[consumed]
                 rec = bad["rec"]
@@ -353,14 +356,15 @@ def convert_many(items, accore, cfg, timeout=300, overwrite=False, stop_event=No
     try:
         todo = [j for j in jobs if not j["skip"]]
         stopped_at = [job for job in parallel.run_groups(parallel.split(todo, workers), _run_group) if job]
+        # Before the stop check: missing / skipped files must be reported for a stopped run too.
+        for j in jobs:
+            if j["skip"]:
+                emit(j["rec"])
         if stopped_at:
             first = min(stopped_at, key=lambda job: job["index"])
             results.append(dict(_new_rec(first["dwg"], first["dxf"]), status="STOPPED",
                                 error="stopped by user"))
             return _finish(results, copies)
-        for j in jobs:
-            if j["skip"]:
-                emit(j["rec"])
     finally:
         _finish(results, copies)
     return results
