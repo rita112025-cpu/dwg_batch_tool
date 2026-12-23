@@ -23,7 +23,7 @@ import accore_launch  # noqa: E402
 import dwgtext  # noqa: E402
 import fontfix  # noqa: E402
 from common import log_error  # noqa: E402
-from batch_common import log_line as _log_line, publish_dwg as _publish  # noqa: E402
+from batch_common import archive_previous, log_line as _log_line, publish_dwg as _publish  # noqa: E402
 from convert_single import copy_hashed as _copy_bytes  # noqa: E402
 from convert_single import safe_tmpdir, sha256  # noqa: E402
 
@@ -120,8 +120,10 @@ def _check_source(job):
         rec["error"] = ((rec.get("error") or "") + f" 無法再讀取來源：{exc}").strip()
 
 
-def _open_logs(logs, stem, fields):
+def _open_logs(logs, stem, fields, extra=()):
+    """Open the records of a new run. ``extra``: other files of this task to archive with them."""
     logs.mkdir(parents=True, exist_ok=True)
+    archive_previous(logs, stem, extra)
     text_log = (logs / f"{stem}.log").open("w", encoding="utf-8")
     csv_file = (logs / f"{stem}_results.csv").open("w", newline="", encoding="utf-8-sig")
     jsonl_file = (logs / f"{stem}_results.jsonl").open("w", encoding="utf-8")
@@ -247,7 +249,8 @@ def run_extract(
     dst_root = Path(output_dir)
     logs = dst_root / "logs"
     try:
-        text_log, csv_file, jsonl_file, writer = _open_logs(logs, "textextract", dwgtext.EXTRACT_FIELDS)
+        text_log, csv_file, jsonl_file, writer = _open_logs(
+            logs, "textextract", dwgtext.EXTRACT_FIELDS, ("textextract_hits.csv",))
         hits_file, hits_writer = _detail_writer(logs, "textextract_hits.csv", dwgtext.HIT_FIELDS)
     except OSError as exc:
         summary["fatal"] = f"輸出資料夾無法寫入：{exc}"
@@ -418,7 +421,8 @@ def run_replace(
     dst_root = Path(output_dir)
     logs = dst_root / "logs"
     try:
-        text_log, csv_file, jsonl_file, writer = _open_logs(logs, "textreplace", dwgtext.REPLACE_FIELDS)
+        text_log, csv_file, jsonl_file, writer = _open_logs(
+            logs, "textreplace", dwgtext.REPLACE_FIELDS, ("textreplace_changes.csv",))
         change_file, change_writer = _detail_writer(logs, "textreplace_changes.csv", dwgtext.CHANGE_FIELDS)
     except OSError as exc:
         summary["fatal"] = f"輸出資料夾無法寫入：{exc}"

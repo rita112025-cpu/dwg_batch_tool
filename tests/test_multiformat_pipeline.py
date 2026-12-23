@@ -207,7 +207,10 @@ def test_cancel_preserves_previous_publication(tmp_path, engineering_cfg, monkey
         log=lambda *args: event.set() if stop_at == 'last_file' else None,
     )
     assert result['stopped'] and result['exit_code'] == 1
-    assert _snapshot(out) == before
+    partial = Path(result['partial_dir'])
+    assert partial.parent == out and (partial / 'database' / 'project.db').is_file()
+    saved = {name: data for name, data in _snapshot(out).items() if not name.startswith(partial.name + '/')}
+    assert saved == before
     assert not list(out.glob('.publish_*'))
 
 
@@ -387,6 +390,17 @@ def test_stale_cad_files_restored_when_publish_fails(tmp_path, engineering_cfg, 
     with pytest.raises(OSError, match='injected publish'):
         run_multiformat(cfg)
     assert _snapshot(out) == before
+
+
+def test_stop_skips_boq_comparison(tmp_path, engineering_cfg):
+    import threading
+
+    for name in ('new.csv', 'old.csv'):
+        (tmp_path / name).write_text('Item,Model,Qty\n1,RTU01,2\n')
+    event = threading.Event()
+    result = run_multiformat(dict(engineering_cfg, output_dir=str(tmp_path / 'out')), [tmp_path / 'new.csv'],
+                             compare=tmp_path / 'old.csv', stop_event=event, progress=lambda *args: event.set())
+    assert result['stopped'] and result['ok'] == 1
 
 
 def test_unrelated_failure_does_not_block_boq_comparison(tmp_path, engineering_cfg):

@@ -77,6 +77,8 @@ app.bat            （或 .venv\Scripts\python app.py）
 tkinter 介面：選輸入/輸出資料夾、勾選處理選項、編輯關鍵字（「儲存設定」才寫入 config.json）、掃描、開始/停止、進度條、Log、結果摘要與開啟結果檔案按鈕。
 處理在背景 thread 執行，UI 只透過 Queue 更新；「停止」只會終止本程式自己啟動的 accoreconsole。
 GUI log 寫入 `output\logs\gui.log`。掃描不會執行 AutoCAD、不修改任何檔案。
+
+每次執行前，上一次的紀錄會整組移到 `logs\history\<任務>_<上次結束時間>\`；固定檔名永遠是最新一次的結果。適用於缺字體修復、文字擷取、文字取代、自動分圖層、Revit 代理圖形與圖框屬性匯出／寫回。程式不會自動刪除 `history`。若上一次的紀錄正被 Excel 等程式鎖定，任務會停止並回報，不會處理圖檔。
 「產生 CSV」控制 analyze 的 CSV；`scada_hits.csv` 只要勾選「SCADA 關鍵字搜尋」就會產生。
 
 ### 同時處理數（並行）
@@ -283,7 +285,7 @@ MTEXT 會把新的純文字嵌回原本的格式碼，所以沒改到的字仍�
 
 介面操作：② 勾選「圖層標準檢查」。輸入／輸出資料夾用 ① 的設定；「圖層標準檔」預設為 `samples\layer_standard.csv`，可直接編輯路徑或按「瀏覽」改選（CSV 或 JSON，範例另有 `samples\layer_standard.json`）。「重新轉換已存在的 DXF」與「包含子資料夾」可勾選。按「開始檢查圖層」（或「開始所選任務」）。結果在 ⑤ 的「圖層標準檢查」按鈕群（開啟 layer_check_report.html、layer_check_summary.csv、layer_check_details.csv）。
 
-DXF 直接用 ezdxf 讀取，不需要 AutoCAD；DWG 先用 accoreconsole 轉成 `layer_check\dxf\`。原始圖檔不會被改寫。圖層標準檔的格式如下（命令列與程式呼叫同樣使用 `layerstd.run(input_dir, output_dir, standard, accore, ...)`）。
+DXF 直接用 ezdxf 讀取，不需要 AutoCAD；DWG 先用 accoreconsole 轉成 `layer_check\dxf\`。原始圖檔不會被改寫。既有 DXF 只有在 DWG 內容（SHA-256，記錄於 `layer_check\dxf_sources.json`）與上次轉檔時相同才會沿用，否則自動重轉；勾選「重新轉換已存在的 DXF」則一律重轉。圖層標準檔的格式如下（命令列與程式呼叫同樣使用 `layerstd.run(input_dir, output_dir, standard, accore, ...)`）。
 
 標準檔每列一條，`kind` 欄位決定類型：
 - `exact` / `wildcard` / `regex`：圖層規則，比對圖層名稱（不分大小寫，第一條符合的規則生效）。`color`（ACI，可寫 `1|7` 或 `1-9`）、`linetype`、`lineweight`（`0.25`、`25` 或 `default`）、`plot`（yes/no）空白表示不限；`required=yes` 表示必須至少有一個圖層符合。
@@ -375,7 +377,7 @@ run.bat
 
 ## 多格式工程資料分析
 
-現有 `run.bat` 與 CAD「開始處理」保留。GUI 新增「資料分析」區，可選多個檔案或使用輸入資料夾；按「分析工程資料」後由背景 thread 呼叫同一 pipeline，非 DWG 格式不需要 AutoCAD。停止會在目前檔案解析完成後生效；DWG 轉檔可中止本工具啟動的程序。結果檔不存在時按鈕停用。
+現有 `run.bat` 與 CAD「開始處理」保留。GUI 新增「資料分析」區，可選多個檔案或使用輸入資料夾；按「分析工程資料」後由背景 thread 呼叫同一 pipeline，非 DWG 格式不需要 AutoCAD。停止會在目前檔案解析完成後生效；DWG 轉檔可中止本工具啟動的程序。若輸出資料夾已有先前的 `project.db`，停止時不會取代先前的報表與資料庫，這次的部分結果另存於 `stopped_<日期>_<時間>\`。結果檔不存在時按鈕停用。
 
 安裝至專案虛擬環境：
 
@@ -400,7 +402,7 @@ run.bat
 
 CSV 以 `config.json/excel_aliases` 辨識標頭；保留 sheet、實際 row number、原始資料列，包含非 BOQ 工作表。CSV 逐列讀取，Excel 使用 read-only 工作表迭代；merged cell 的原始錨點及空白位置保留，不把空白猜成數值。數量、單價與金額轉為數值，未知值留空。巨集不執行，公式使用檔案儲存的快取結果，工具不重算公式。
 
-BOQ 比對使用唯一 item/model 組合，缺少時以完整 description 作候選；重複或空 key 標 `MATCH_UNCERTAIN`。支援新增、移除、數量、單位、文字、規格、價格改變及未改變；無法轉為數值的數量與價格以原始文字比對；多種變更以 `|` 保留。指定 `--compare` 時只能有一份新版 BOQ；新舊兩份 BOQ 都必須完整解析，其他檔案解析失敗只記錄警告；舊版仍保留於資料庫，但不參與目前 CAD/IFC 對 BOQ 的比對。
+BOQ 比對使用唯一 item/model 組合，缺少時以完整 description 作候選；重複或空 key 標 `MATCH_UNCERTAIN`。支援新增、移除、數量、單位（`UNIT_CHANGED`）、文字、規格（`SPECIFICATION_CHANGED`）、價格改變及未改變；數量或價格不是純數字（例如「1式」）時以儲存格原文比對，並記錄於 `parse_warnings_json`；多種變更以 `|` 保留。指定 `--compare` 時只能有一份新版 BOQ；新舊兩份 BOQ 都必須完整解析，其他檔案解析失敗只記錄警告；舊版仍保留於資料庫，但不參與目前 CAD/IFC 對 BOQ 的比對。
 
 ### 輸出與來源追溯
 

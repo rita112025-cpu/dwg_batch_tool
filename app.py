@@ -2,7 +2,6 @@
 import json
 import os
 import queue
-import re
 import sys
 import threading
 import tkinter as tk
@@ -17,19 +16,20 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import common  # noqa: E402
 import env_check  # noqa: E402
 import pipeline  # noqa: E402
-import dwg_version  # noqa: E402
+import dwg_version  # noqa: E402,F401  (tests patch app.dwg_version)
 import fontfix  # noqa: E402
 import fontfix_batch  # noqa: E402
-import proxybatch  # noqa: E402
+import proxybatch  # noqa: E402,F401  (tests patch app.proxybatch)
 import dwgtext  # noqa: E402
 import textbatch  # noqa: E402
 import layerclass  # noqa: E402
 import layerbatch  # noqa: E402
-import dwgdiff  # noqa: E402
+import dwgdiff  # noqa: E402,F401  (tests patch app.dwgdiff)
 import layerstd  # noqa: E402
 import parallel  # noqa: E402
 import titleblock  # noqa: E402
 import titleblock_batch  # noqa: E402
+import gui_tasks  # noqa: E402
 
 try:  # crisp text on high-DPI Windows displays
     import ctypes
@@ -1056,8 +1056,7 @@ class App:
 
     # ---------- task settings: validate -> run -> render ----------
     def _require_accore(self, action):
-        if not self.env_ok:
-            raise TaskError(f"無法{action}", "找不到可用的 accoreconsole；請先完成環境設定並重新檢查。")
+        gui_tasks.require_accore(self.env_ok, action)
 
     def _fontfix_version(self):
         label = self.ff_version_box.get()
@@ -1074,12 +1073,7 @@ class App:
         return None
 
     def _text_folders(self):
-        src = self.v_in.get().strip()
-        dst = self.v_out.get().strip()
-        problem = fontfix.directory_problem(src, dst)
-        if problem:
-            raise TaskError("路徑錯誤", problem)
-        return src, dst
+        return gui_tasks.check_folders(self.v_in.get(), self.v_out.get())
 
     def _replace_color(self):
         if not self.v_rp_recolor.get():
@@ -1091,19 +1085,10 @@ class App:
 
     # ---- prepare: read and validate the current widgets, or raise TaskError ----
     def _prepare_scan(self):
-        src = self.v_in.get().strip()
-        if not Path(src).is_dir():
-            raise TaskError("輸入資料夾不存在", src or "請選擇輸入資料夾")
-        return dict(input_dir=src, recursive=self.opts["recursive"].get())
+        return gui_tasks.prepare_scan(self.v_in.get(), self.opts["recursive"].get())
 
     def _prepare_versions(self):
-        src = self.v_in.get().strip()
-        dst = self.v_out.get().strip()
-        if not Path(src).is_dir():
-            raise TaskError("輸入資料夾不存在", src or "請選擇輸入資料夾")
-        if not dst:
-            raise TaskError("請指定輸出資料夾", "")
-        return dict(input_dir=src, output_dir=dst, recursive=self.opts["recursive"].get())
+        return gui_tasks.prepare_versions(self.v_in.get(), self.v_out.get(), self.opts["recursive"].get())
 
     def _prepare_fontfix(self):
         self._require_accore("修復字體")
@@ -1121,13 +1106,10 @@ class App:
         )
 
     def _prepare_proxygraphics(self):
-        self._require_accore("設定代理圖形")
-        src, dst = self._text_folders()
-        return dict(
-            src=src, dst=dst, accore=self.cfg.get("accoreconsole", ""),
+        return gui_tasks.prepare_proxygraphics(
+            self.env_ok, self.v_in.get(), self.v_out.get(), accore=self.cfg.get("accoreconsole", ""),
             recursive=self.opts["recursive"].get(), overwrite=self.v_pg_overwrite.get(),
-            timeout=int(self.cfg.get("timeout_seconds", 300)),
-        )
+            timeout=int(self.cfg.get("timeout_seconds", 300)))
 
     def _prepare_extract(self):
         self._require_accore("擷取文字")
@@ -1196,52 +1178,19 @@ class App:
         return dict(cfg=cfg, opts={key: var.get() for key, var in self.opts.items()})
 
     def _prepare_analysis(self):
-        cfg = self._current_cfg()
-        cfg["recursive"] = self.opts["recursive"].get()
-        inputs = self.analysis_inputs or [cfg["input_dir"]]
-        if not cfg["output_dir"] or any(not Path(p).exists() for p in inputs):
-            raise TaskError("路徑錯誤", "請選擇存在的輸入檔案／資料夾，並指定輸出資料夾。")
-        return dict(cfg=cfg, inputs=inputs)
+        return gui_tasks.prepare_analysis(self._current_cfg(), self.opts["recursive"].get(), self.analysis_inputs)
 
     def _prepare_diff(self):
-        old, new = self.v_df_old.get().strip(), self.v_df_new.get().strip()
-        dst = self.v_out.get().strip()
-        if not old or not new or not dst:
-            raise TaskError("路徑錯誤", "請指定舊版、新版與輸出資料夾。")
-        if not Path(old).exists() or not Path(new).exists():
-            raise TaskError("路徑錯誤", "舊版或新版的檔案／資料夾不存在。")
-        # dwgdiff writes converted DXFs under the output folder; inside an input tree a later
-        # run would scan them as inputs.
-        for label, path in (("舊版", old), ("新版", new)):
-            if Path(path).is_dir():
-                problem = fontfix.directory_problem(path, dst)
-                if problem:
-                    raise TaskError("路徑錯誤", f"{label}：{problem}")
-        raw = self.v_df_tol.get().strip()
-        try:
-            tolerance = float(raw)
-        except ValueError:
-            raise TaskError("座標容差錯誤", "座標容差必須是數字。") from None
-        if tolerance < 0:
-            raise TaskError("座標容差錯誤", "座標容差不可為負數。")
-        return dict(
-            old=old, new=new, dst=dst, accore=self._accore(), tolerance=tolerance,
-            recursive=self.opts["recursive"].get(), use_handles=self.v_df_handles.get(),
-            include_paper=self.v_df_paper.get(), timeout=int(self.cfg.get("timeout_seconds", 300)),
-        )
+        return gui_tasks.prepare_diff(
+            self.v_df_old.get(), self.v_df_new.get(), self.v_out.get(), self.v_df_tol.get(),
+            accore=self._accore(), recursive=self.opts["recursive"].get(), use_handles=self.v_df_handles.get(),
+            include_paper=self.v_df_paper.get(), timeout=int(self.cfg.get("timeout_seconds", 300)))
 
     def _prepare_layerstd(self):
-        src, dst = self._text_folders()
-        standard = self.v_ls_standard.get().strip()
-        try:
-            layerstd.load_standard(standard)
-        except (OSError, ValueError, re.error) as exc:
-            raise TaskError("圖層標準檔", str(exc)) from None
-        return dict(
-            src=src, dst=dst, standard=standard, accore=self._accore(),
+        return gui_tasks.prepare_layerstd(
+            self.v_in.get(), self.v_out.get(), self.v_ls_standard.get(), accore=self._accore(),
             recursive=self.opts["recursive"].get(), overwrite=self.v_ls_overwrite.get(),
-            timeout=int(self.cfg.get("timeout_seconds", 300)),
-        )
+            timeout=int(self.cfg.get("timeout_seconds", 300)))
 
     def _prepare_tb_read(self):
         self._require_accore("匯出圖框屬性")
@@ -1269,17 +1218,10 @@ class App:
 
     # ---- run: called on the worker thread; never touches tkinter ----
     def _run_scan(self, params, log, progress):
-        return pipeline.scan(params["input_dir"], params["recursive"])
+        return gui_tasks.run_scan(params)
 
     def _run_versions(self, params, log, progress):
-        csv_path = Path(params["output_dir"]) / "csv" / "dwg_versions.csv"
-        rows = dwg_version.write_version_csv(
-            [Path(params["input_dir"])], csv_path, recursive=params["recursive"])
-        ok = sum(row["status"] == "OK" for row in rows)
-        unknown = sum(row["status"] == "UNKNOWN_CODE" for row in rows)
-        return dict(csv=str(csv_path), total=len(rows), ok=ok, unknown=unknown,
-                    invalid=len(rows) - ok - unknown,
-                    dwt=sum(row["extension"] == ".dwt" for row in rows))
+        return gui_tasks.run_versions(params)
 
     def _run_fontfix(self, params, log, progress):
         return fontfix_batch.run(
@@ -1290,11 +1232,7 @@ class App:
         )
 
     def _run_proxygraphics(self, params, log, progress):
-        return proxybatch.run(
-            params["src"], params["dst"], params["accore"], recursive=params["recursive"],
-            overwrite=params["overwrite"], timeout=params["timeout"],
-            stop_event=self.stop_event, progress=progress, log=log,
-        )
+        return gui_tasks.run_proxygraphics(params, log, progress, self.stop_event)
 
     def _run_extract(self, params, log, progress):
         return textbatch.run_extract(
@@ -1333,23 +1271,13 @@ class App:
                                      stop_event=self.stop_event)
 
     def _run_analysis(self, params, log, progress):
-        return pipeline.run_pipeline(params["cfg"], dict(multiformat=True, inputs=params["inputs"]),
-                                     log=log, progress=progress, stop_event=self.stop_event)
+        return gui_tasks.run_analysis(params, log, progress, self.stop_event)
 
     def _run_diff(self, params, log, progress):
-        return dwgdiff.run(
-            params["old"], params["new"], params["dst"], params["accore"], tolerance=params["tolerance"],
-            recursive=params["recursive"], use_handles=params["use_handles"],
-            include_paper=params["include_paper"], timeout=params["timeout"],
-            stop_event=self.stop_event, on_progress=progress, log=log,
-        )
+        return gui_tasks.run_diff(params, log, progress, self.stop_event)
 
     def _run_layerstd(self, params, log, progress):
-        return layerstd.run(
-            params["src"], params["dst"], params["standard"], params["accore"],
-            recursive=params["recursive"], overwrite=params["overwrite"], timeout=params["timeout"],
-            stop_event=self.stop_event, progress=progress, log=log,
-        )
+        return gui_tasks.run_layerstd(params, log, progress, self.stop_event)
 
     def _run_tb_read(self, params, log, progress):
         return titleblock_batch.run_read(
@@ -1368,39 +1296,21 @@ class App:
     # ---- render: turn one finished result into (state, verdict, body) ----
     @staticmethod
     def _failed_files_block(items):
-        items = list(items or [])
-        if not items:
-            return ""
-        shown = "\n".join(f"  - {friendly_failure(item)}" for item in items[:8])
-        if len(items) > 8:
-            shown += f"\n  ... 另有 {len(items) - 8} 個（見 errors.log）"
-        return f"\n\n失敗檔案：\n{shown}"
+        return gui_tasks.failed_files_block(items)
+
+    def _show_rendered(self, out):
+        """Apply a gui_tasks.Rendered: status label + log entry; returns (state, verdict, body)."""
+        if out.status_line is not None:
+            self.v_scan.set(out.status_line)
+        if out.log:
+            self._log(*out.log)
+        return out.state, out.verdict, out.body
 
     def _render_scan(self, result):
-        if result.get("fatal"):
-            self.v_scan.set("")
-            return "failed", "掃描失敗", f"錯誤：{result['fatal']}"
-        self.v_scan.set(
-            f"找到 DWG：{result['dwg']}｜DXF：{result['dxf']}｜總容量：{pipeline.fmt_size(result['size'])}｜"
-            f"資料夾：{result['folders']}｜中文檔名：{result['chinese']}｜空白路徑：{result['spaces']}｜"
-            f"重複檔名：{result['duplicates']}")
-        self._log("INFO", self.v_scan.get())
-        total = result["dwg"] + result["dxf"]
-        return "success", "掃描完成", (
-            f"檔案：{total}　DWG：{result['dwg']}　DXF：{result['dxf']}　資料夾：{result['folders']}")
+        return self._show_rendered(gui_tasks.render_scan(result))
 
     def _render_versions(self, result):
-        if result.get("fatal"):
-            self.v_scan.set("")
-            return "failed", "版本表失敗", f"錯誤：{result['fatal']}"
-        self.v_scan.set(
-            f"版本表完成：{result['total']} 檔（DWT {result['dwt']}）｜已辨識：{result['ok']}｜"
-            f"未知代碼：{result['unknown']}｜異常：{result['invalid']}")
-        self._log("OK", f"DWG/DWT 版本表已輸出：{result['csv']}")
-        state = "warning" if result["unknown"] or result["invalid"] else "success"
-        return state, "版本表完成", (
-            f"檔案：{result['total']}　已辨識：{result['ok']}　未知代碼：{result['unknown']}　"
-            f"異常：{result['invalid']}　DWT：{result['dwt']}\n結果：{result['csv']}")
+        return self._show_rendered(gui_tasks.render_versions(result))
 
     def _render_fontfix(self, result):
         if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
@@ -1425,18 +1335,7 @@ class App:
         return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
 
     def _render_proxygraphics(self, result):
-        if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
-            state, verdict = "warning", "沒有找到 DWG"
-        else:
-            state, verdict = classify_outcome(result)
-        lines = [
-            f"DWG：{result.get('dwg', 0)}　成功：{result.get('ok', 0)}　"
-            f"失敗：{result.get('failed', 0)}　略過：{result.get('skipped', 0)}",
-            "結果：logs/proxygraphics_results.csv",
-        ]
-        if result.get("fatal"):
-            lines.append(f"錯誤：{result['fatal']}")
-        return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
+        return self._show_rendered(gui_tasks.render_proxygraphics(result))
 
     def _render_text_result(self, result, detail_line, result_path):
         if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
@@ -1498,47 +1397,13 @@ class App:
         return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
 
     def _render_analysis(self, result):
-        state, verdict = classify_outcome(result)
-        lines = [
-            f"檔案：{result.get('total', 0)}　成功：{result.get('ok', 0)}　"
-            f"失敗：{result.get('failed', 0)}　略過：{result.get('skipped', 0)}　"
-            f"警告：{result.get('warnings', 0)}",
-        ]
-        if result.get("fatal"):
-            lines.append(f"錯誤：{result['fatal']}")
-        return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
+        return self._show_rendered(gui_tasks.render_analysis(result))
 
     def _render_diff(self, result):
-        if result.get("pairs", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
-            state, verdict = "warning", "沒有找到可比對的 DWG / DXF"
-        else:
-            state, verdict = classify_outcome(result)
-        lines = [
-            f"配對：{result.get('pairs', 0)}　有差異：{result.get('changed', 0)}　"
-            f"相同：{result.get('identical', 0)}　只在一邊：{result.get('skipped', 0)}　"
-            f"失敗：{result.get('failed', 0)}",
-            f"新增：{result.get('added', 0)}　刪除：{result.get('removed', 0)}　修改：{result.get('modified', 0)}",
-            "結果：dwgdiff/diff_summary.csv、dwgdiff/diff_details.csv",
-        ]
-        if result.get("fatal"):
-            lines.append(f"錯誤：{result['fatal']}")
-        return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
+        return self._show_rendered(gui_tasks.render_diff(result))
 
     def _render_layerstd(self, result):
-        if result.get("dwg", 0) == 0 and not result.get("fatal") and not result.get("stopped"):
-            state, verdict = "warning", "沒有找到 DWG / DXF"
-        else:
-            state, verdict = classify_outcome(result)
-            if state == "success" and result.get("violations"):
-                state, verdict = "warning", "檢查完成，有圖層不符合標準"
-        lines = [
-            f"檔案：{result.get('dwg', 0)}　已檢查：{result.get('ok', 0)}　失敗：{result.get('failed', 0)}",
-            f"違規：{result.get('violations', 0)}（錯誤 {result.get('errors', 0)}）",
-            "報告：layer_check/layer_check_report.html",
-        ]
-        if result.get("fatal"):
-            lines.append(f"錯誤：{result['fatal']}")
-        return state, verdict, "\n".join(lines) + self._failed_files_block(result.get("failed_files"))
+        return self._show_rendered(gui_tasks.render_layerstd(result))
 
     def _render_tb_read(self, result):
         if result.get("csv"):
