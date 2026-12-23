@@ -30,6 +30,7 @@ from ezdxf import bbox, recover  # noqa: E402
 
 import convert_batch  # noqa: E402
 from common import log_error  # noqa: E402
+from dxf_entity import entity_layer, is_raw, raw_numbers, raw_properties  # noqa: E402
 
 DRAWING_SUFFIXES = (".dwg", ".dxf")
 ADDED, REMOVED, MODIFIED = "ADDED", "REMOVED", "MODIFIED"
@@ -114,6 +115,11 @@ def _geometry(entity):
                 geom["bbox"] = _floats(box.extmin) + _floats(box.extmax)
         except Exception:  # noqa: BLE001  (bbox is best effort for exotic entities)
             pass
+    if is_raw(entity):
+        # Without this, two different raw-tag entities would be reported as identical.
+        numbers = raw_numbers(entity)
+        if numbers:
+            geom["raw"] = numbers
     return geom
 
 
@@ -139,14 +145,18 @@ def entity_record(entity, layout):
     """Plain dict snapshot of one entity (everything later compared)."""
     kind = entity.dxftype()
     geom = _geometry(entity)
+    if is_raw(entity):
+        props = {name: str(value) for name, value in raw_properties(entity).items() if name in _PROP_ATTRS}
+    else:
+        props = {name: str(entity.dxf.get(name)) for name in _PROP_ATTRS if entity.dxf.hasattr(name)}
     rec = {
         "handle": entity.dxf.handle or "",
         "type": kind,
-        "layer": entity.dxf.get("layer", "0"),
+        "layer": entity_layer(entity),
         "layout": layout,
         "category": _CATEGORY.get(kind, "ENTITY"),
         "geom": geom,
-        "props": {name: str(entity.dxf.get(name)) for name in _PROP_ATTRS if entity.dxf.hasattr(name)},
+        "props": props,
         "content": {},
         "attribs": {},
         "position": _position(geom),

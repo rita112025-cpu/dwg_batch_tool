@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import load_config, resolve, log_error, this_run_targets
+from dxf_entity import entity_layer
 
 import ezdxf
 import scada_rules
@@ -87,7 +88,7 @@ def analyze(dxf_path, rel_name, doc=None):
         for e in layout:
             t = e.dxftype()
             res["entity_types"][t] += 1
-            raw_layer = e.dxf.get("layer", "0")
+            raw_layer = entity_layer(e)
             layer = canonical_text(raw_layer)
             layer_count[layer] += 1
             h = e.dxf.get("handle", "")

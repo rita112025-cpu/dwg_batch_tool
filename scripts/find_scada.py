@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import load_config, resolve, log_error, this_run_targets
 from analyze_dxf import iter_layouts, xyz, mtext_plain, canonical_text
+from dxf_entity import entity_layer
 import scada_rules
 from scada_rules import HIT_FIELDS, OBJECT_FIELDS, EXCLUDED
 
@@ -41,7 +42,7 @@ def search_doc(doc, rel, rules):
         ctx = "" if layout.is_any_layout else canonical_text(layout.name)
         for e in layout:
             t = e.dxftype()
-            layer, h = canonical_text(e.dxf.get("layer", "0")), e.dxf.get("handle", "")
+            layer, h = canonical_text(entity_layer(e)), e.dxf.get("handle", "")
             if t == "TEXT":
                 add("TEXT", layer, ctx, canonical_text(e.dxf.text), xyz(e.dxf.insert), h)
             elif t == "MTEXT":

@@ -35,6 +35,7 @@ from pathlib import Path
 import ezdxf
 
 from common import log_error
+from dxf_entity import entity_layer
 
 STANDARD_FIELDS = ["kind", "pattern", "value", "color", "linetype", "lineweight", "plot",
                    "required", "description"]
@@ -296,7 +297,7 @@ def read_layers(doc):
     for block in doc.blocks:
         target = layout_counts if block.is_any_layout else block_counts
         for entity in block:
-            key = entity.dxf.get("layer", "0").casefold()
+            key = entity_layer(entity).casefold()
             target[key] = target.get(key, 0) + 1
     layers = []
     for layer in doc.layers:
@@ -400,9 +401,9 @@ def check_file(path, std):
     """Read a DXF and check it. Returns ``(summary_row, detail_rows)``; never raises for bad files."""
     try:
         doc = ezdxf.readfile(str(path))
-    except (OSError, ezdxf.DXFError) as exc:
+        layers, violations = check_doc(doc, std)
+    except Exception as exc:  # noqa: BLE001  (one bad drawing must not stop the batch)
         return summarize(path, [], [], status="FAILED", error=f"{type(exc).__name__}: {exc}"), []
-    layers, violations = check_doc(doc, std)
     return summarize(path, layers, violations), [dict(file=str(path), **v) for v in violations]
 
 
