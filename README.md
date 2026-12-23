@@ -270,6 +270,53 @@ MTEXT 會把新的純文字嵌回原本的格式碼，所以沒改到的字仍�
 - 物件配對：先用 handle，handle 對不上時用「類型＋圖層＋配置＋幾何指紋」，再用「座標差都在容差內」。座標容差預設 `0.001`。取消「優先以 handle 配對」就只用幾何配對。
 - 輸出（`輸出\dwgdiff\`）：`diff_summary.csv`（每組檔案一列：狀態、新增／刪除／修改數、各類別數量）、`diff_details.csv`（每筆變更：file、category、change_type=ADDED/REMOVED/MODIFIED、layer、handle、field、before、after、position）、`diff_report.json`（同樣內容加比對參數）。
 
+### 出圖前檢查（命令列）
+出圖前檢查標註文字、尺寸文字與圖層名稱。目前只有命令列，尚未接到 GUI。只以合成 DXF 測試過，**尚未用真實 AutoCAD 轉出的圖面驗證**。
+
+```
+.venv\Scripts\python scripts\preflight.py <檔案或資料夾> <輸出資料夾> --standard <允許圖層清單.csv>
+```
+
+```mermaid
+flowchart TD
+    A[DWG / DXF] --> B[建立副本並記錄 SHA-256]
+    B --> C[DWG 副本轉 DXF]
+    C --> D[檢查標註文字、尺寸文字、圖層名稱]
+    D --> E[核對原始檔 SHA-256]
+    E --> F[輸出 CSV 與 HTML]
+    B -->|失敗| U[UNKNOWN]
+    C -->|失敗| U
+    E -->|不同| U
+    U --> F
+```
+
+結果分為 `PASS`、`MISMATCH`、`UNKNOWN`。讀不到或配對不到的一律是 `UNKNOWN`，不算通過；圖中沒有該類物件時為 `NO_ITEMS`。整張圖只要有一筆 `MISMATCH` 或 `UNKNOWN` 就不通過。
+
+| 檢查 | 內容 |
+|---|---|
+| `dimension` | 手動輸入的標註文字，與「幾何量測值 × `DIMLFAC`」比較。自動文字不列入。隱藏、沒有數字、多個數字、`≥400` 這類條件值、座標式標註為 `UNKNOWN`。 |
+| `size_text` | TEXT、MTEXT、圖塊屬性、LEADER、MULTILEADER 裡的 `400mm*200mm*150mm`，與標註比較。有引線時比對箭頭所指物件的標註，可判定 `MISMATCH`；沒有引線時只按距離配對，不一致只會列為 `UNKNOWN`（`SUSPECT_MISMATCH`）。電纜、電氣與螺栓規格（`3C x 2.5mm²`、`3x380V`、`M12x50`）不當成尺寸。 |
+| `layer` | 圖層名稱不在允許清單內。清單格式同「圖層標準檢查」的標準檔，這裡只看名稱，也包含圖元用到、但圖層表沒有的圖層。`setting,unlisted_layers,off` 時，清單外的圖層為 `UNKNOWN`。 |
+
+| 參數 | 預設 | 說明 |
+|---|---|---|
+| `--length-tol` | `0.5` | 長度容許誤差（mm） |
+| `--angle-tol` | `0.1` | 角度容許誤差（度） |
+| `--leader-factor` | `1` | 引線箭頭到物件的距離，文字高度的倍數 |
+| `--search-factor` | `20` | 沒有引線時的搜尋範圍，文字高度的倍數 |
+| `--assume-unit` | 無 | 圖面沒有設定單位（`$INSUNITS=0`）時採用的單位 |
+| `--accore` | `config.json` | DWG 才需要；DXF 不需要 AutoCAD |
+| `--no-recursive` | 否 | 不含子資料夾 |
+
+輸出在 `輸出\preflight\`：`preflight_summary.csv`（每檔一列）、`preflight_details.csv`（每筆結果，含 handle、位置、容許誤差）、`preflight_report.html`。再次執行時，前一次的報告移到 `preflight\history\`。結束代碼：0 全部通過、1 有不通過的檔案、2 無法執行。
+
+限制：
+- 只開啟副本。副本在 `preflight\work\`，結束後刪除；輸入與輸出不可互相包含。
+- 外部參考的內容不檢查，會列為 `UNKNOWN`；`檔名|圖層` 形式的圖層也是 `UNKNOWN`。
+- 有縮放的圖塊內，標註與尺寸文字為 `UNKNOWN`。
+- 引線所指物件必須是封閉聚合線、圓、橢圓或圖塊；用單獨線段畫的外框只能按距離配對。
+- 關閉或凍結圖層上的物件也會檢查。
+
 ### DXF 檢查（圖層圖元數量比對）
 先用 AutoCAD 流程輸出 DXF，再用 `scripts\dxfcheck.py` 檢查（只讀、不需 AutoCAD）。圖層名稱不分大小寫、可用萬用字元；預設只算 ModelSpace，INSERT 算一個圖元。
 ```

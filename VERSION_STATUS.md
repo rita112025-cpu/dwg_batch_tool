@@ -36,6 +36,7 @@ Allowed (controlled, bounded, reversible):
 - Regression tests / validation tooling
 - Bug fixes and evidence-quality improvements
 - DWG batch-tool upgrade (2026-10, user-approved; backend only, GUI wiring pending in a separate PR): DWG revision diff, title-block attribute batch read/write, layer standard check report, parallel accoreconsole execution (`workers`), test coverage work
+- Pre-plot checks (2026-12, user-approved phase 1: `scripts/preflight.py`, command line only): dimension text, written sizes, layer names. Synthetic DXF tests only; real AutoCAD output NOT TESTED; GUI wiring not approved yet
 
 Still frozen:
 
