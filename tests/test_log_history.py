@@ -60,13 +60,13 @@ def test_second_run_keeps_the_first_runs_records(task, tmp_path):
     before = {name: (out / "logs" / name).read_bytes() for name in names}
 
     assert run(src, out)["fatal"] == ""
-    folders = list((out / "logs" / "history").iterdir())
-    assert len(folders) == 1 and folders[0].name.startswith(stem + "_2")
+    folders = list((out / "logs" / "history").glob(f"{stem}_2*"))
+    assert len(folders) == 1
     assert {name: (folders[0] / name).read_bytes() for name in names} == before
     assert (out / "logs" / f"{stem}_results.csv").is_file()      # the fixed name is the latest run
 
     assert run(src, out)["fatal"] == ""
-    assert len(list((out / "logs" / "history").iterdir())) == 2
+    assert len(list((out / "logs" / "history").glob(f"{stem}_2*"))) == 2
 
 
 def _records(logs, text):
@@ -119,3 +119,64 @@ def test_locked_records_stop_the_task_before_any_drawing(task, tmp_path, monkeyp
     summary = run(src, out)
     assert "open in Excel" in summary["fatal"] and summary["results"] == []
     assert (out / "logs" / f"{stem}_results.csv").read_bytes() == before
+
+
+# ---------- the exported attribute table is user-editable, so a new export must keep it ----------
+@pytest.fixture
+def exported(tmp_path):
+    src, out = tmp_path / "in", tmp_path / "out"
+    src.mkdir()
+    (src / "圖 a.dwg").write_bytes(HEADER)
+    summary = titleblock_batch.run_read(src, out, FAKE, patterns="TITLE-*")
+    table = Path(summary["csv"])
+    fresh = table.read_bytes()
+    edited = fresh.replace("一樓平面圖".encode(), "二樓平面圖".encode())
+    assert edited != fresh
+    table.write_bytes(edited)
+    return src, out, table, fresh, edited
+
+
+def _kept_tables(out):
+    return sorted((out / "logs" / "history").glob("titleblock_attrs_*/titleblock_attrs.csv"))
+
+
+def test_reexport_keeps_the_edited_table_and_it_can_still_be_written_back(exported):
+    src, out, table, fresh, edited = exported
+    messages = []
+    summary = titleblock_batch.run_read(src, out, FAKE, patterns="TITLE-*",
+                                        log=lambda level, message: messages.append(message))
+    assert summary["fatal"] == "" and table.read_bytes() == fresh
+    kept = _kept_tables(out)
+    assert [path.read_bytes() for path in kept] == [edited]
+    assert any(str(kept[0].parent) in message for message in messages)
+    assert not list(out.glob("*.tmp"))
+    written = titleblock_batch.run_write(src, out / "back", FAKE, csv_path=kept[0], dry_run=True)
+    assert written["fatal"] == "" and written["changes"] == 1
+
+
+def test_failed_export_leaves_the_edited_table_in_place(exported, monkeypatch):
+    src, out, table, _fresh, edited = exported
+
+    def broken(*_args):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(titleblock_batch, "move_to_history", broken)
+    summary = titleblock_batch.run_read(src, out, FAKE, patterns="TITLE-*")
+    assert "locked" in summary["fatal"]
+    assert table.read_bytes() == edited and not list(out.glob("*.tmp"))
+
+
+def test_table_open_in_excel_stops_before_reading_any_drawing(exported, monkeypatch):
+    src, out, table, _fresh, edited = exported
+    real_open = Path.open
+
+    def locked(self, mode="r", *args, **kwargs):
+        if self == table and mode == "r+b":
+            raise PermissionError("in use")
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", locked)
+    monkeypatch.setattr(titleblock_batch, "_dump", lambda *args: pytest.fail("a drawing was read"))
+    summary = titleblock_batch.run_read(src, out, FAKE, patterns="TITLE-*")
+    assert "titleblock_attrs.csv" in summary["fatal"] and "in use" in summary["fatal"]
+    assert table.read_bytes() == edited and _kept_tables(out) == []

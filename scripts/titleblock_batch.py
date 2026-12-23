@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fontfix  # noqa: E402
 import textbatch  # noqa: E402
 import titleblock  # noqa: E402
+from batch_common import move_to_history  # noqa: E402
 from common import log_error  # noqa: E402
 from convert_single import safe_tmpdir, sha256  # noqa: E402
 
@@ -146,7 +147,10 @@ def run_read(
     progress=None,
     log=None,
 ):
-    """Export attributes of matching title blocks to ``output_dir/titleblock_attrs.csv``."""
+    """Export attributes of matching title blocks to ``output_dir/titleblock_attrs.csv``.
+
+    An earlier table, which the user may have edited, is moved to ``logs/history`` first.
+    """
     log = log or (lambda level, message: None)
     progress = progress or (lambda index, total, path: None)
     started = time.time()
@@ -159,6 +163,12 @@ def run_read(
     dst_root = Path(output_dir)
     logs = dst_root / "logs"
     csv_path = dst_root / titleblock.ATTRS_CSV
+    if csv_path.exists():
+        try:  # open in Excel: say so now, not after every drawing has been read
+            csv_path.open("r+b").close()
+        except OSError as exc:
+            summary["fatal"] = f"無法更新 {csv_path.name}，請先關閉正在使用它的程式：{exc}"
+            return summary
     try:
         text_log, res_file, jsonl_file, writer = textbatch._open_logs(logs, "titleblock_read", titleblock.READ_FIELDS)
     except OSError as exc:
@@ -211,10 +221,19 @@ def run_read(
                 label = titleblock.READ_STATUS[rec["status"]]
                 _log_line(text_log, f"{label} {name}（{rec['blocks']} 個圖框）")
                 log("OK", f"{label} {name}（{rec['blocks']} 個圖框）")
-        with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
+        # Complete the new table before the earlier one is moved away.
+        new_table = csv_path.with_name(f"{csv_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        temps.append(new_table)
+        with new_table.open("w", newline="", encoding="utf-8-sig") as handle:
             out = csv.DictWriter(handle, titleblock.BASE_COLUMNS + columns, restval="")
             out.writeheader()
             out.writerows(all_rows)
+        kept = move_to_history(dst_root, [csv_path.name], logs / "history", csv_path.stem)
+        os.replace(new_table, csv_path)
+        if kept:
+            note = f"先前的 {csv_path.name}（含已編輯的內容）保留於 {kept}"
+            _log_line(text_log, note)
+            log("INFO", note)
         summary["csv"] = str(csv_path)
     except Exception as exc:  # noqa: BLE001
         summary["fatal"] = f"{type(exc).__name__}: {exc}"
