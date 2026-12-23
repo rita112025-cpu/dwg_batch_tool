@@ -22,6 +22,7 @@ from pathlib import Path
 import ezdxf
 from ezdxf import bbox
 
+from dxf_entity import entity_layer
 from titleblock import name_matches, parse_patterns
 
 
@@ -42,7 +43,7 @@ def count_entities(doc, layers=None, all_layouts=False):
     result = {}
     for layout in _layouts(doc, all_layouts):
         for entity in layout:
-            layer = entity.dxf.layer
+            layer = entity_layer(entity)
             if patterns is not None and not _layer_matches(layer, patterns):
                 continue
             result.setdefault(layer, Counter())[entity.dxftype()] += 1
@@ -52,7 +53,7 @@ def count_entities(doc, layers=None, all_layouts=False):
 def layer_extents(doc, layer, all_layouts=False):
     """Bounding box ``(min_xyz, max_xyz)`` of a layer's entities, or None when empty/unmeasurable."""
     entities = [e for layout in _layouts(doc, all_layouts) for e in layout
-                if e.dxf.layer.casefold() == layer.casefold()]
+                if entity_layer(e).casefold() == layer.casefold()]
     if not entities:
         return None
     box = bbox.extents(entities, fast=True)
