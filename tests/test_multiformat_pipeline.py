@@ -280,3 +280,15 @@ def test_boq_comparison_rejects_failed_or_non_boq_source(tmp_path, engineering_c
         run_multiformat(cfg, compare=old)
     assert _snapshot(out) == before
     assert not list(out.glob('.publish_*'))
+
+
+def test_cp950_csvs_run_through_pipeline(tmp_path, engineering_cfg):
+    inp = tmp_path / 'input'
+    inp.mkdir()
+    (inp / 'boq.csv').write_text('項次,型號,數量\n1,不斷電,2\n', encoding='cp950')
+    (inp / 'clash.csv').write_text('clash_id,clash_name,object_a,object_b,status\n1,碰撞,A,B,new\n', encoding='cp950')
+    out = tmp_path / 'out'
+    result = run_multiformat(dict(engineering_cfg, input_dir=str(inp), output_dir=str(out)))
+    assert result['ok'] == 2 and not result['failed_files']
+    assert '不斷電' in (out / 'excel/boq_items.csv').read_text(encoding='utf-8-sig')
+    assert '碰撞' in (out / 'navisworks/navis_clashes.csv').read_text(encoding='utf-8-sig')

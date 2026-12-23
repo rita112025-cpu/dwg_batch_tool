@@ -4,6 +4,7 @@ import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from html.parser import HTMLParser
+from common import csv_encoding
 from engineering_data import evidence, UnsupportedFormat, parser_cli
 
 
@@ -56,7 +57,7 @@ def parse(path, store, cfg):
     if Path(path).suffix.lower() in ('.html', '.htm'):
         count = html_report(path, store, cfg)
     elif Path(path).suffix.lower() == '.csv':
-        with open(path, encoding='utf-8-sig', newline='') as f:
+        with open(path, encoding=csv_encoding(path), newline='') as f:
             reader = csv.DictReader(f)
             if not {'clash_id', 'clash_name', 'object_a', 'object_b', 'status'} <= set(reader.fieldnames or []):
                 raise UnsupportedFormat('Not a recognized clash CSV (canonical clash columns required)')

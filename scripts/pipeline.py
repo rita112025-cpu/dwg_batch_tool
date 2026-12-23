@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import resolve, log_error
+from common import resolve, log_error, csv_encoding
 import env_check
 import batch_convert
 import analyze_dxf
@@ -70,7 +70,7 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
             try:
                 hash_before = digest(path)
                 if path.suffix.lower() == '.csv':
-                    with path.open(encoding='utf-8-sig', newline='') as f:
+                    with path.open(encoding=csv_encoding(path), newline='') as f:
                         header = next(csv.reader(f), [])
                     if {'clash_id', 'clash_name', 'object_a', 'object_b', 'status'} <= set(header): kind = 'navisworks'
                 if kind == 'cad':

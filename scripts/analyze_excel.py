@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from itertools import chain, islice
 from pathlib import Path
+from common import csv_encoding
 from engineering_data import evidence, parser_cli
 from name_normalizer import normalize_name
 
@@ -26,7 +27,7 @@ def header_key(value):
 def sheets(path):
     if Path(path).suffix.lower() == '.csv':
         # csv.reader streams rows and also supports ragged title/header rows.
-        with open(path, encoding='utf-8-sig', newline='') as f:
+        with open(path, encoding=csv_encoding(path), newline='') as f:
             yield 'CSV', csv.reader(f)
     else:
         import openpyxl
@@ -60,12 +61,25 @@ def parse(path, store, cfg):
             if not any(data.get(k) for k in ('item_no', 'description', 'model')):
                 continue
             for k in ('quantity', 'unit_price', 'amount'):
+                data[k + '_text'] = str(data.get(k, '')).strip()   # kept because number() blanks e.g. '2 SET'
                 data[k] = number(data.get(k))
             store.add('boq_items', evidence(path, 'Excel', f'{sheet}!row:{rowno}', sheet=sheet, row_number=rowno, **data), 'excel/boq_items.csv')
             count += 1
         store.report('excel/excel_sheets.csv', evidence(path, 'Excel', sheet, sheet=sheet, header_row=head+1, is_boq=boq, items=count))
         store.report('excel/boq_summary.csv', evidence(path, 'Excel', sheet, sheet=sheet, items=count))
     return 'OK'
+
+
+def field_changed(field, x, y):
+    """Numeric fields that did not parse on either side are compared by their source text."""
+    a, b = x.get(field, ''), y.get(field, '')
+    if field in ('quantity', 'unit_price', 'amount') and a == '' and b == '':
+        field += '_text'
+    elif field not in ('specification', 'unit'):
+        return a != b
+    # str(): the same value may be a number in a workbook and text in a CSV or PDF
+    a, b = (str(r.get(field) or '').strip() for r in (x, y))
+    return a != b
 
 
 def compare(old, new):
@@ -85,8 +99,9 @@ def compare(old, new):
         else:
             x, y = left[0], right[0]
             status = []
-            for field, label in [('quantity','QUANTITY_CHANGED'), ('description','DESCRIPTION_CHANGED'), ('unit_price','PRICE_CHANGED'), ('amount','PRICE_CHANGED')]:
-                if x.get(field, '') != y.get(field, '') and label not in status: status.append(label)
+            for field, label in [('quantity','QUANTITY_CHANGED'), ('unit','UNIT_CHANGED'), ('description','DESCRIPTION_CHANGED'),
+                                 ('specification','SPECIFICATION_CHANGED'), ('unit_price','PRICE_CHANGED'), ('amount','PRICE_CHANGED')]:
+                if field_changed(field, x, y) and label not in status: status.append(label)
             status = status or ['UNCHANGED']
         yield dict(key=json.dumps(k), result='|'.join(status), evidence_a=json.dumps(left, ensure_ascii=False), evidence_b=json.dumps(right, ensure_ascii=False), evidence_level='DERIVED', source_type='Excel', source_file='|'.join(sorted({r['source_file'] for r in left+right})), source_location='explicit revision comparison')
 
