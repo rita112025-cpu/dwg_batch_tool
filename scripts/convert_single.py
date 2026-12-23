@@ -203,13 +203,16 @@ def run_accore(cmd, timeout, stop_event=None):
             return -1, out, err, why
 
 
-def convert(dwg, dxf, accore, cfg=None, timeout=300, overwrite=False, stop_event=None, keep_doc=False):
+def convert(dwg, dxf, accore, cfg=None, timeout=None, overwrite=False, stop_event=None, keep_doc=False):
     """Returns dict(source, output, status, return_code, file_size, elapsed_seconds, error).
 
+    ``timeout`` in seconds; None uses ``timeout_seconds`` from the config.
     With ``keep_doc=True`` a valid result also carries ``doc``: the ezdxf document parsed during
     validation, so the caller does not have to read the DXF again.
     """
     cfg = cfg or load_config()
+    if timeout is None:
+        timeout = cfg.get("timeout_seconds", 300)
     dwg, dxf = Path(dwg), Path(dxf)
     logs = resolve(cfg, "output_dir") / "logs"
     logs.mkdir(parents=True, exist_ok=True)

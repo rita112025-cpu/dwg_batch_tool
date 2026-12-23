@@ -400,14 +400,14 @@ run.bat
 
 CSV 以 `config.json/excel_aliases` 辨識標頭；保留 sheet、實際 row number、原始資料列，包含非 BOQ 工作表。CSV 逐列讀取，Excel 使用 read-only 工作表迭代；merged cell 的原始錨點及空白位置保留，不把空白猜成數值。數量、單價與金額轉為數值，未知值留空。巨集不執行，公式使用檔案儲存的快取結果，工具不重算公式。
 
-BOQ 比對使用唯一 item/model 組合，缺少時以完整 description 作候選；重複或空 key 標 `MATCH_UNCERTAIN`。支援新增、移除、數量、文字、價格改變及未改變；多種變更以 `|` 保留。指定 `--compare` 時只能有一份新版 BOQ；舊版仍保留於資料庫，但不參與目前 CAD/IFC 對 BOQ 的比對。
+BOQ 比對使用唯一 item/model 組合，缺少時以完整 description 作候選；重複或空 key 標 `MATCH_UNCERTAIN`。支援新增、移除、數量、單位、文字、規格、價格改變及未改變；無法轉為數值的數量與價格以原始文字比對；多種變更以 `|` 保留。指定 `--compare` 時只能有一份新版 BOQ；新舊兩份 BOQ 都必須完整解析，其他檔案解析失敗只記錄警告；舊版仍保留於資料庫，但不參與目前 CAD/IFC 對 BOQ 的比對。
 
 ### 輸出與來源追溯
 
 ```text
 output_multi/
   cad/             layers, texts, blocks, attribs, dimensions, file_index,
-                   block_summary, scada_hits, object_hits, scada_excluded, json/, dxf/
+                   block_summary, scada_hits, object_hits, scada_excluded, json/, dxf/, stale/
   ifc/             ifc_objects, ifc_systems, ifc_spaces, ifc_summary
   excel/           excel_sheets, excel_tables, boq_items, boq_summary, boq_compare
   pdf/             pdf_pages, pdf_sections, pdf_hits, pdf_summary
@@ -420,7 +420,7 @@ output_multi/
 
 以上表格名稱均輸出 `.csv`。`project.db` 包含 `project_files`、`engineering_objects`、`requirements`、`boq_items`、`documents`、`document_sections`、`clashes`、`cross_reference_results`；`exports` 保存額外 parser 報表的完整 JSON。物件建立 normalized_name、source_type、object_type、system 索引。固定 schema 以外的原始欄位仍保存在 `payload_json`，可還原完整解析紀錄。
 
-每筆資料保留 `source_file`、`source_type`、`source_location`、`evidence_level`。一般解析為 `PARSED`，跨來源及版本比對為 `DERIVED`；不自動產生人工確認，也不改寫 `SOURCE`。檔案索引記錄 SHA-256、UTC 解析時間與狀態；每次成功發布的資料庫代表**此次選定輸入的快照**，不是歷次累加。重跑不重複新增資料列，標準 CSV 無資料時仍輸出表頭；歷次 CAD 轉檔及 JSON 檔會保留，因此本次清單以 `project_files` 為準。
+每筆資料保留 `source_file`、`source_type`、`source_location`、`evidence_level`。一般解析為 `PARSED`，跨來源及版本比對為 `DERIVED`；不自動產生人工確認，也不改寫 `SOURCE`。檔案索引記錄 SHA-256、UTC 解析時間與狀態；每次成功發布的資料庫代表**此次選定輸入的快照**，不是歷次累加。重跑不重複新增資料列，標準 CSV 無資料時仍輸出表頭；`cad/dxf`、`cad/json` 只放本次成功解析的圖；先前執行留下、本次未產生的檔案會移到 `cad/stale/`，不會刪除。
 
 單檔失敗會 rollback 該檔解析資料，繼續其他檔案；`logs/errors.log` 記錄 file、stage、exception type、message。CLI 遇到失敗、缺少 dependency、OCR_REQUIRED 或停止時回傳非零。GUI 顯示 `Completed with warnings`。輸出不可等同或包含選定的來源；輸出位於輸入資料夾內時會自動排除輸出樹，避免重複解析自己的結果。
 
