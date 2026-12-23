@@ -103,5 +103,4 @@ def test_convert_batch_finds_markers_split_across_reads(tmp_path, monkeypatch):
     assert (consumed, stopped, fail_msg) == (2, False, "")
     assert finished == [(jobs[0]["spath"], "圖面A.dwg"), (jobs[1]["spath"], "B 圖.dwg")]
     assert started == [jobs[1]["spath"]]          # on_start fires for the next file after each DONE
-    assert all(job["sha_before"] for job in jobs)
     assert len(list(logs.glob("batch_*.stdout.log"))) == 1

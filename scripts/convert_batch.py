@@ -1,9 +1,15 @@
-"""Convert many DWGs inside ONE accoreconsole process (one console window for the whole batch).
+"""Convert many DWGs with few accoreconsole processes (one console window per COPY_BATCH_FILES drawings).
 
-Mechanism (all verified on AutoCAD 2027 accoreconsole):
-  * one generated script: for each DWG -> _OPEN "<path>" -> marker -> _SAVEAS DXF <Enter> "<tmp.dxf>" -> marker
-  * script is read with the ANSI code page; quoted paths with spaces / Chinese work, the output
-    target is still an ASCII temp file that Python validates and moves to the final name
+Original DWGs are never opened by AutoCAD: each one is copied to the temp folder first (hashed in the
+same read, before accoreconsole starts), only the copy is opened, and the original is hashed again
+afterwards. ``/readonly`` is not used: it belongs to ``/i <dwg>``, while a batch opens its files by script.
+To bound disk use, only the drawings of the next launch are copied, and their copies are deleted when
+that launch ends. Relative xrefs may not resolve from a copy.
+
+Mechanism (markers, restart and SAVEAS verified on AutoCAD 2027 accoreconsole, before every DWG was copied):
+  * one generated script: for each DWG -> _OPEN "<copy>" -> marker -> _SAVEAS DXF <Enter> "<tmp.dxf>" -> marker
+  * script is read with the ANSI code page; copies and output targets are ASCII temp files, and
+    Python validates each DXF and moves it to the final name
   * stdout (UTF-16) is streamed; markers give per-file progress
   * a corrupt DWG makes AutoCAD show a MessageBox and stall -> detected from stdout, that file is
     failed, the process is killed (only our own PID) and restarted for the remaining files
@@ -13,7 +19,6 @@ Mechanism (all verified on AutoCAD 2027 accoreconsole):
 import codecs
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -24,7 +29,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import parallel
 from common import resolve, log_error, decode_console
-from convert_single import sha256, safe_tmpdir, _terminate, install_dxf, mtime_or_none, note_retained
+from convert_single import (copy_hashed, sha256, safe_tmpdir, _terminate, install_dxf, mtime_or_none,
+                            note_retained)
+
+# Most drawings / bytes copied ahead for one accoreconsole launch (per worker). A drawing larger than
+# the byte limit is still converted, in a launch of its own.
+COPY_BATCH_FILES = 50
+COPY_BATCH_BYTES = 1 << 30
 
 OPEN_RE = re.compile(r"DWGBATCH_OPEN_(\d+)\|([^|\r\n]*)\|")
 DONE_RE = re.compile(r"DWGBATCH_DONE_(\d+)_")
@@ -33,13 +44,6 @@ DONE_RE = re.compile(r"DWGBATCH_DONE_(\d+)_")
 def _new_rec(dwg, dxf):
     return dict(source=str(dwg), output=str(dxf), status="", return_code=None,
                 file_size=0, elapsed_seconds=0.0, error="")
-
-
-def _ansi_ok(s):
-    try:
-        return s.encode("mbcs").decode("mbcs") == s and '"' not in s
-    except Exception:  # noqa: BLE001
-        return False
 
 
 class _Locked(Exception):
@@ -174,7 +178,6 @@ def _run_launch(jobs, accore, cfg, timeout, stop_event, on_start, finalize, tmpd
                 if i not in opened:
                     opened[i] = m.group(2)
                     opened_at[i] = time.time()
-                    jobs[i]["sha_before"] = jobs[i].get("sha_before") or sha256(jobs[i]["dwg"])
                     last_progress = time.time()
             for m in DONE_RE.finditer(text, max(marker_from, scan_from)):
                 i = int(m.group(1))
@@ -234,7 +237,7 @@ def convert_many(items, accore, cfg, timeout=300, overwrite=False, stop_event=No
     total = len(items)
     jobs = []
     tmpdir = safe_tmpdir(logs)
-    copies = []
+    copies = []  # every temp DWG this run created; nothing else is ever deleted
     previous = {}  # output path -> mtime of the DXF that was there before this run
     emit_lock = threading.Lock()
 
@@ -266,14 +269,10 @@ def convert_many(items, accore, cfg, timeout=300, overwrite=False, stop_event=No
             dxf.parent.mkdir(parents=True, exist_ok=True)
             if not os.access(dxf.parent, os.W_OK):
                 raise PermissionError(f"no write permission: {dxf.parent}")
-            spath = str(dwg).replace("\\", "/")
-            if not _ansi_ok(spath):  # not representable in the ANSI script: use a read-only copy
-                cp = tmpdir / f"in_{uuid.uuid4().hex[:8]}.dwg"
-                shutil.copyfile(dwg, cp)
-                copies.append(cp)
-                spath = str(cp).replace("\\", "/")
+            copy = tmpdir / f"in_{uuid.uuid4().hex}.dwg"
             tmp = tmpdir / f"{uuid.uuid4().hex[:10]}.dxf"
-            jobs.append(dict(rec=rec, skip=False, dwg=dwg, dxf=dxf, spath=spath,
+            jobs.append(dict(rec=rec, skip=False, dwg=dwg, dxf=dxf, copy=copy,
+                             spath=str(copy).replace("\\", "/"),
                              tmp=str(tmp).replace("\\", "/"), tmp_path=tmp, index=idx))
         except Exception as e:  # noqa: BLE001
             rec["status"], rec["error"] = "ERROR", f"{type(e).__name__}: {e}"
@@ -314,43 +313,92 @@ def convert_many(items, accore, cfg, timeout=300, overwrite=False, stop_event=No
             else:
                 # AutoCAD keeps the last saved DXF open until the next document/exit
                 raise _Locked()
-        if job.get("sha_before") and sha256(job["dwg"]) != job["sha_before"]:
-            rec["status"], rec["error"] = "SOURCE_MODIFIED", rec["error"] + " source DWG hash changed!"
+        check_source(job)
         emit(rec)
 
+    def check_source(job):
+        """Compare the original with the hash taken before AutoCAD started."""
+        rec = job["rec"]
+        try:
+            if sha256(job["dwg"]) != job["sha_before"]:
+                rec["status"], rec["error"] = "SOURCE_MODIFIED", rec["error"] + " source DWG hash changed!"
+        except OSError as e:
+            rec["status"] = "ERROR"
+            rec["error"] += f" cannot re-check source DWG: {type(e).__name__}: {e}"
+
+    def stopping():
+        return stop_event is not None and stop_event.is_set()
+
+    def stage(job):
+        """Copy and hash the original once; a relaunch after a stall reuses the copy."""
+        if "sha_before" not in job:
+            copies.append(job["copy"])
+            job["sha_before"] = copy_hashed(job["dwg"], job["copy"])
+
+    def stage_more(pending):
+        """The next launch: pending[0] (already staged) plus following drawings within the copy limits.
+        A drawing that cannot be copied (locked, disk full) ends the launch here; it is tried again
+        as the first one of the next launch, when the copies of this one are gone."""
+        chunk, size = [pending[0]], pending[0]["copy"].stat().st_size
+        for job in pending[1:COPY_BATCH_FILES]:
+            if stopping():
+                break
+            try:
+                size += job["dwg"].stat().st_size
+                if size > COPY_BATCH_BYTES:
+                    break
+                stage(job)
+            except OSError:
+                break
+            chunk.append(job)
+        return chunk
+
     def _run_group(group):
-        """Convert ``group`` in one accoreconsole (relaunched after a stall). Returns the
-        job the user stopped at, or None."""
+        """Convert ``group`` with one accoreconsole at a time (a new one per copy window, and after
+        a stall). Returns the job the user stopped at, or None."""
+        def _on_start(job):
+            on_start(job["index"] + 1, total, str(job["dwg"]))
+
         deferred = []
-        pos = 0
-        while pos < len(group):
-            if stop_event is not None and stop_event.is_set():
-                return group[pos]
-            chunk = group[pos:]
-            on_start(chunk[0]["index"] + 1, total, str(chunk[0]["dwg"]))
-            def _on_start(job):
-                on_start(job["index"] + 1, total, str(job["dwg"]))
+        pending = list(group)
+        while pending:
+            if stopping():
+                return pending[0]
+            _on_start(pending[0])
+            try:
+                stage(pending[0])
+            except OSError as e:
+                rec = pending.pop(0)["rec"]
+                rec.update(status="ERROR", error=f"cannot copy source DWG: {type(e).__name__}: {e}")
+                emit(rec)
+                continue
+            chunk = stage_more(pending)
+            if stopping():
+                return pending[0]
             consumed, stopped, fail_msg, rc = _run_launch(
                 chunk, accore, cfg, timeout, stop_event, _on_start,
                 lambda job, name, elapsed: finalize(job, name, elapsed, deferred),
                 tmpdir, logs, None)
-            pos += consumed
+            finished = chunk[:consumed]
             pending_moves = list(deferred)  # process is gone now, temp files are released
             deferred.clear()
             for d in pending_moves:
                 finalize(*d, deferred, retries=40)
-            if stopped:
-                if pos >= len(group):
-                    return None
-                _rm(group[pos]["tmp_path"])  # the half-written DXF of the interrupted drawing
-                return group[pos]
-            if consumed < len(chunk) and fail_msg:
+            if not stopped and consumed < len(chunk) and fail_msg:
                 bad = chunk[consumed]
-                rec = bad["rec"]
-                rec.update(status="DXF_INVALID", return_code=rc, error=fail_msg)
+                bad["rec"].update(status="DXF_INVALID", return_code=rc, error=fail_msg)
                 _rm(bad["tmp_path"])
-                emit(rec)
-                pos += 1
+                check_source(bad)
+                emit(bad["rec"])
+                finished.append(bad)
+            for job in finished:
+                _rm(job["copy"])
+            del pending[:len(finished)]
+            if stopped:
+                if not pending:
+                    return None
+                _rm(pending[0]["tmp_path"])  # the half-written DXF of the interrupted drawing
+                return pending[0]
         return None
 
     try:
@@ -364,14 +412,9 @@ def convert_many(items, accore, cfg, timeout=300, overwrite=False, stop_event=No
             first = min(stopped_at, key=lambda job: job["index"])
             results.append(dict(_new_rec(first["dwg"], first["dxf"]), status="STOPPED",
                                 error="stopped by user"))
-            return _finish(results, copies)
     finally:
-        _finish(results, copies)
-    return results
-
-
-def _finish(results, copies):
-    for c in copies:
-        c.unlink(missing_ok=True)
-    copies.clear()
+        for copy in copies:
+            _rm(copy)
+            if copy.exists():
+                log_error(cfg, f"temporary DWG copy could not be deleted: {copy}")
     return results

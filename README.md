@@ -327,11 +327,15 @@ DXF 直接用 ezdxf 讀取，不需要 AutoCAD；DWG 先用 accoreconsole 轉成
 - `text_quality`：`OK` / `EMPTY` / `SUSPECT_ENCODING`（純 `?`、含 U+FFFD、控制字元、或 `?` 緊鄰中日文字）。文字原樣保留，不影響檔案狀態。
 - 統計文字：`Keyword Hits`（scada_hits 列數）與 `Unique Matched Objects`（object_hits 列數）為不同數字，均由實際資料計算。
 
-## 批次轉檔機制（單一 accoreconsole 視窗）
-整批 DWG 由**同一個** accoreconsole 程序處理（`scripts\convert_batch.py`）：產生一份 script，對每個 DWG 執行 `_OPEN` → `_SAVEAS DXF`，並用 stdout 標記回報每檔進度。
-- 遇到損壞的 DWG，AutoCAD 會跳出訊息框並卡住；程式從 stdout 偵測到後，把該檔標為失敗、只終止自己啟動的那個 accoreconsole，再為剩餘檔案重開一個（此時才會多出一個視窗）。
-- 每檔以 `DWGNAME` 標記確認實際開啟的是預期的圖，避免開檔失敗時把上一張圖存成這一檔。
-- 路徑可直接以雙引號放進 script（含空白、中文皆已實測）；若檔名含 ANSI 碼頁（此機為 cp950）無法表示的字元（例如 emoji），會先複製唯讀副本到暫存資料夾再開啟（此情況下該圖的外部參考相對路徑可能失效）。
+## 批次轉檔機制（每批共用一個 accoreconsole 視窗）
+DWG 分批處理，每批由**同一個** accoreconsole 程序完成（`scripts\convert_batch.py`）：先把這一批的 DWG 複製到暫存資料夾，再產生一份 script，對每個副本執行 `_OPEN` → `_SAVEAS DXF`，並用 stdout 標記回報每檔進度。
+- 原始 DWG 只會被讀取，不會交給 AutoCAD 開啟。複製時同時計算原檔 SHA-256（早於該批 accoreconsole 啟動），處理後再算一次；不一致時狀態為 `SOURCE_MODIFIED`（例如轉檔期間有人存檔）。使用者按停止而中斷的圖不做事後比對。
+- 為限制暫存空間，每批最多 50 個檔案或合計 1 GiB（`COPY_BATCH_FILES`、`COPY_BATCH_BYTES`），單一圖檔超過 1 GiB 時自成一批。該批結束即刪除已處理的副本，再複製下一批。`workers` 大於 1 時，上限按每個程序各自計算。超過一批時會依序啟動多個 accoreconsole。
+- 只刪除本次執行建立的副本；刪不掉的副本會記錄在 `logs/errors.log`。
+- **外部參考限制**：副本不在原資料夾，以相對路徑或同資料夾尋找的外部參考（xref）可能無法解析。這適用於批次轉檔的所有圖；需要外部參考時，可改用直接開啟原檔的 `convert_single.py`（`/readonly`）。
+- 遇到損壞的 DWG，AutoCAD 會跳出訊息框並卡住；程式從 stdout 偵測到後，把該檔標為失敗、只終止自己啟動的那個 accoreconsole，再為剩餘檔案重開一個（會多出一個視窗）。
+- 每檔以 `DWGNAME` 標記確認實際開啟的是預期的副本（副本檔名不重複），避免開檔失敗時把上一張圖存成這一檔。
+- script 內只出現 ASCII 暫存路徑，因此原始檔名可含空白、中文或 ANSI 碼頁無法表示的字元（例如 emoji）。
 - 視窗因輸出被程式接走而只會顯示空白黑底，屬正常。
 - `convert_single.py` 仍為每檔獨立一個程序。
 
@@ -371,7 +375,8 @@ run.bat
 ## 安全規則
 此工具不修改原始 DWG。
 
-所有 DWG 使用唯讀方式處理（`/readonly`，並在轉檔前後比對 SHA-256）。
+- 批次轉檔（`convert_batch.py`）：AutoCAD 只開啟暫存副本，不使用 `/readonly`；原檔在 accoreconsole 啟動前與處理後各計算一次 SHA-256 並比對。
+- 單檔轉檔（`convert_single.py`）：以 `/readonly` 直接開啟原檔，並在轉檔前後比對 SHA-256。
 
 所有衍生檔案輸出至 output 目錄。
 
