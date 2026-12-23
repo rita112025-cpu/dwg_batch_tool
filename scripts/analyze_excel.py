@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from itertools import chain, islice
 from pathlib import Path
+from common import csv_encoding
 from engineering_data import evidence, parser_cli
 from name_normalizer import normalize_name
 
@@ -30,7 +31,7 @@ def header_key(value):
 def sheets(path):
     if Path(path).suffix.lower() == '.csv':
         # csv.reader streams rows and also supports ragged title/header rows.
-        with open(path, encoding='utf-8-sig', newline='') as f:
+        with open(path, encoding=csv_encoding(path), newline='') as f:
             yield 'CSV', csv.reader(f)
     else:
         import openpyxl
@@ -88,6 +89,8 @@ def comparable(row, field):
     value = row.get(field)
     if value is None or value == '':
         value = row.get(field + '_text')
+    if field in ('unit', 'specification'):   # 24 in a workbook equals '24' in a CSV or PDF
+        return cell_text(value)
     return '' if value is None else value.strip() if isinstance(value, str) else value
 
 

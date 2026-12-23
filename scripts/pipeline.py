@@ -1,11 +1,14 @@
 """GUI-facing orchestration. No tkinter here; safe to run in a worker thread."""
 import datetime
+import hashlib
+import re
+import shutil
 import sys
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import resolve, log_error
+from common import resolve, log_error, csv_encoding
 import env_check
 import batch_convert
 import analyze_dxf
@@ -35,7 +38,6 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
     import importlib
     import json
     import os
-    import shutil
     import tempfile
     from engineering_data import Store, digest, evidence, UnsupportedFormat
     import cross_reference
@@ -64,11 +66,17 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
     store = Store(temporary)
     summary = dict(total=len(files), ok=0, failed=0, skipped=0, warnings=0, failed_files=[], stopped=False, fatal='', dwg=0, dxf=0, keyword_hits=0, unique_objects=0, suspect_texts=0)
     log = log or (lambda level, msg: None)
+    staging = None
+    keep_staging = False
+
+    def stop_requested() -> bool:
+        if stop_event is not None and stop_event.is_set(): summary['stopped'] = True
+        return summary['stopped']
+
     try:
+        staging = Path(tempfile.mkdtemp(prefix='.publish_', dir=out))
         for i, path in enumerate(files, 1):
-            if stop_event is not None and stop_event.is_set():
-                summary['stopped'] = True
-                break
+            if stop_requested(): break
             kind = routes.get(path.suffix.lower(), 'unsupported')
             if progress: progress(kind.upper(), i, len(files), str(path))
             status, error, hash_before = 'OK', '', ''
@@ -76,11 +84,11 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
             try:
                 hash_before = digest(path)
                 if path.suffix.lower() == '.csv':
-                    with path.open(encoding='utf-8-sig', newline='') as f:
+                    with path.open(encoding=csv_encoding(path), newline='') as f:
                         header = next(csv.reader(f), [])
                     if {'clash_id', 'clash_name', 'object_a', 'object_b', 'status'} <= set(header): kind = 'navisworks'
                 if kind == 'cad':
-                    status = _parse_cad(path, store, cfg, out, stop_event)
+                    status = _parse_cad(path, store, cfg, staging / 'new', stop_event)
                     summary[path.suffix.lower()[1:]] += 1
                 elif kind == 'unsupported':
                     raise UnsupportedFormat(f'Unsupported format: {path.suffix}')
@@ -95,6 +103,8 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
                 summary['stopped'] = True
             except Exception as exc:
                 store.db.execute('ROLLBACK TO file_parse')
+                if kind == 'cad':   # no rows are kept, so do not publish its DXF/JSON either
+                    for artifact in _cad_artifacts(staging / 'new', path): artifact.unlink(missing_ok=True)
                 status = 'SKIPPED_DEPENDENCY' if isinstance(exc, ImportError) else ('UNSUPPORTED_FORMAT' if isinstance(exc, UnsupportedFormat) else 'FAILED')
                 error = f'{type(exc).__name__}: {exc}'
                 if isinstance(exc, ImportError): error += '; install the parser dependency listed in requirements.txt / requirements-ifc.txt'
@@ -107,42 +117,53 @@ def run_multiformat(cfg, inputs=None, log=None, progress=None, stop_event=None, 
             store.add('project_files', evidence(path, path.suffix.lstrip('.').upper(), file_id=__import__('hashlib').sha256(str(path).encode()).hexdigest(), file_hash=hash_before, parsed_at=datetime.datetime.now(datetime.timezone.utc).isoformat(), status=status, error=error, **revisions.get(path, {})))
             store.db.commit()
             log('OK' if status == 'OK' else 'WARN', f'{path.name}: {status} {error}')
-            if summary['stopped']: break
+            if stop_requested(): break
         summary['keyword_hits'] = store.db.execute("SELECT count(*) FROM exports WHERE report IN ('cad/scada_hits.csv', 'pdf/pdf_hits.csv')").fetchone()[0]
         summary['unique_objects'] = store.db.execute("SELECT count(*) FROM exports WHERE report='cad/object_hits.csv'").fetchone()[0]
         cross_reference.run(store, cfg, str(Path(compare).resolve()) if compare else None)
-        if compare:
+        if compare and summary['stopped']:
+            log('WARN', 'BOQ comparison skipped: the analysis was stopped')
+        elif compare:
             from analyze_excel import compare as compare_boq
             old_path = str(Path(compare).resolve())
+            incomplete = {r['source_file'] for r in store.rows('project_files') if r['status'] != 'OK'}
             old, new = [], []
             for row in store.rows('boq_items'):
                 (old if row['source_file'] == old_path else new).append(row)
-            if len({r['source_file'] for r in new}) > 1:
+            if not old or not new:
+                raise ValueError('BOQ revision comparison requires parsed BOQ rows from both old and new sources')
+            if len({r['source_file'] for r in new}) != 1:
                 raise ValueError('BOQ revision comparison requires exactly one new BOQ source; select that file explicitly')
+            compared = {old_path, new[0]['source_file']}
+            if incomplete & compared:
+                raise ValueError('BOQ revision comparison unavailable: a BOQ source did not parse successfully')
+            others = sorted(Path(p).name for p in incomplete if Path(p).suffix.lower() in {'.csv', '.xlsx', '.xlsm', '.pdf'})
+            if others:
+                log('WARN', f"BOQ comparison used {Path(new[0]['source_file']).name}; not fully parsed and not compared: {', '.join(others)}")
             for row in compare_boq(old, new): store.report('excel/boq_compare.csv', row)
         store.db.commit()
-        target = out
-        if summary['stopped'] and (dbdir / 'project.db').exists():
-            # Never replace an earlier result with the partial one of a stopped run.
-            target = _stopped_dir(out)
-            summary['partial_dir'] = str(target)
-            log('WARN', f'已停止：先前的報表與 project.db 未變更，這次的部分結果另存於 {target}')
-        staging = Path(tempfile.mkdtemp(prefix='.publish_', dir=out))
-        keep_staging = False
         try:
             store.export(staging / 'new')
             _empty_reports(staging / 'new', store)
             store.db.close()
-            _publish(staging, target, Path(temporary), target / 'database' / 'project.db')
+            target = out
+            if stop_requested() and (dbdir / 'project.db').exists():
+                # Never replace an earlier result with the partial one of a stopped run.
+                target = _stopped_dir(out)
+                summary['partial_dir'] = str(target)
+                log('WARN', f'已停止：先前的報表與 project.db 未變更，這次的部分結果另存於 {target}')
+            retired = _publish(staging, target, Path(temporary), target / 'database' / 'project.db')
+            if retired: log('INFO', f'{retired} CAD file(s) from earlier runs moved to {target / "cad" / "stale"}')
         except _RollbackIncomplete:
             keep_staging = True   # originals still sit in staging/old; do not delete them
             raise
-        finally:
-            if not keep_staging: shutil.rmtree(staging, ignore_errors=True)
     except BaseException:
         store.db.close()
         Path(temporary).unlink(missing_ok=True)
         raise
+    finally:
+        if staging is not None and not keep_staging:
+            shutil.rmtree(staging, ignore_errors=True)
     summary.update(elapsed=time.time()-start, exit_code=int(bool(summary['failed'] or summary['warnings'] or summary['stopped'])))
     log('WARN' if summary['exit_code'] else 'OK', 'Completed with warnings' if summary['exit_code'] else 'Completed')
     return summary
@@ -152,11 +173,30 @@ class _RollbackIncomplete(RuntimeError):
     pass
 
 
+def _cad_artifacts(out, path):
+    """(DXF, JSON) paths written for one drawing; the token keeps same-named drawings apart."""
+    name = path.stem + '_' + hashlib.sha256(str(path).encode()).hexdigest()[:12]
+    return out / 'cad' / 'dxf' / (name + '.dxf'), out / 'cad' / 'json' / (name + '.json')
+
+
+def _stale_cad(staging, out):
+    """Published CAD artifacts that this run did not produce (drawing failed, removed or not selected)."""
+    return [p for kind in ('dxf', 'json') for p in sorted((out / 'cad' / kind).glob('*.' + kind))
+            if re.search(r'_[0-9a-f]{12}$', p.stem) and not (staging / 'new' / 'cad' / kind / p.name).exists()]
+
+
 def _publish(staging, out, temp_db, final_db):
     """Move staged reports, then project.db last, into out. Existing files are moved aside first;
     a failing move restores them and removes new files, so out is left as it was. A process kill
-    skips the restore (staging/old keeps the originals)."""
+    skips the restore (staging/old keeps the originals).
+    CAD files of earlier runs go to cad/stale, so cad/dxf and cad/json always match project.db.
+    Returns the number of files moved there."""
     import os
+    stale = _stale_cad(staging, out)
+    for path in stale:   # copied, not moved: the original stays restorable from staging/old
+        copy = staging / 'new' / 'cad' / 'stale' / path.parent.name / path.name
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, copy)
     moves = [(src, out / src.relative_to(staging / 'new')) for src in sorted(p for p in (staging / 'new').rglob('*') if p.is_file())]
     moves.append((temp_db, final_db))
     done, made_dirs = [], []
@@ -170,6 +210,12 @@ def _publish(staging, out, temp_db, final_db):
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(dest, backup)
             done.append((dest, backup))   # recorded before the move so a failed move still restores the original
+            if src == temp_db:   # the database goes last, after everything that can still fail
+                for path in stale:
+                    backup = staging / 'old' / path.relative_to(out)
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(path, backup)
+                    done.append((path, backup))
             os.replace(src, dest)
     except BaseException as exc:
         errors = []
@@ -185,6 +231,7 @@ def _publish(staging, out, temp_db, final_db):
         if errors:
             raise _RollbackIncomplete(f'Publish failed ({type(exc).__name__}: {exc}) and {len(errors)} file(s) could not be restored; originals kept in {staging / "old"}: ' + '; '.join(errors)) from exc
         raise
+    return len(stale)
 
 
 def _empty_reports(out, store):
@@ -203,12 +250,13 @@ def _parse_cad(path, store, cfg, out, stop_event):
     import json
     from engineering_data import evidence, digest
     from convert_single import convert
-    token = __import__('hashlib').sha256(str(path).encode()).hexdigest()[:12]
+    token = hashlib.sha256(str(path).encode()).hexdigest()[:12]
+    dxf_path, json_path = _cad_artifacts(out, path)
     import ezdxf
     import scada_rules
     target, doc = path, None
     if path.suffix.lower() == '.dwg':
-        target = out / 'cad' / 'dxf' / (path.stem + '_' + token + '.dxf')
+        target = dxf_path
         result = convert(path, target, cfg['accoreconsole'], cfg, overwrite=True, stop_event=stop_event, keep_doc=True)
         doc = result.pop('doc', None)
         if result['status'] == 'STOPPED': raise _ConversionStopped
@@ -233,9 +281,8 @@ def _parse_cad(path, store, cfg, out, stop_event):
                     specs = {a['text'] for a in props['attributes'] if a.get('tag','').upper() in spec_tags}
                     values['specification'] = next(iter(specs)) if len(specs)==1 else None
                 store.add('engineering_objects', evidence(path, 'CAD', row.get('handle', ''), object_id=token+':'+row.get('handle', ''), object_type='INSERT' if category == 'blocks' else row['entity_type'], name=row.get('block_name', row.get('text', '')), properties_json=json.dumps(props, ensure_ascii=False), **values))
-    json_dir = out / 'cad' / 'json'
-    json_dir.mkdir(parents=True, exist_ok=True)
-    (json_dir / (path.stem + '_' + token + '.json')).write_text(json.dumps(dict(index=info, **rows), ensure_ascii=False), encoding='utf-8')
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(dict(index=info, **rows), ensure_ascii=False), encoding='utf-8')
     hits, excluded = find_scada.search_doc(doc, str(path), rules)
     for name, values in [('scada_hits', hits), ('scada_excluded', excluded), ('object_hits', scada_rules.build_object_hits(hits)), ('block_summary', scada_rules.build_block_summary(rows['blocks'], rules, rows['attribs']))]:
         for row in values: store.report('cad/'+name+'.csv', dict(row, **evidence(path, 'CAD', row.get('handle', ''))))

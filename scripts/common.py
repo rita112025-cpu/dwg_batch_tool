@@ -85,6 +85,21 @@ def log_error(cfg_or_dir, msg):
         f.write(f"[{ts}] {msg}\n")
 
 
+def csv_encoding(path) -> str:
+    """Encoding of a CSV: UTF-8 (with or without BOM) first, then cp950, which Excel writes on
+    Traditional Chinese Windows. Reads in chunks; raises UnicodeDecodeError when neither fits."""
+    first_error = None
+    for encoding in ("utf-8-sig", "cp950"):
+        try:
+            with open(path, encoding=encoding, newline="") as f:
+                while f.read(1 << 20):
+                    pass
+            return encoding
+        except UnicodeDecodeError as exc:
+            first_error = first_error or exc
+    raise first_error
+
+
 def decode_console(data: bytes) -> str:
     """accoreconsole writes UTF-16 (with BOM) when redirected; fall back to utf-8/mbcs."""
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):

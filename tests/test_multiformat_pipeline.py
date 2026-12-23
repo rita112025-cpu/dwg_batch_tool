@@ -174,3 +174,247 @@ def test_publish_move_failure_restores_previous_output(tmp_path, engineering_cfg
     assert _snapshot(out) == before
     assert not list((out / 'database').glob('project_*.db'))
     assert not [p for p in out.iterdir() if p.name.startswith('.publish_')]
+
+
+@pytest.mark.parametrize('stop_at', ['before', 'progress', 'last_file', 'export'])
+def test_cancel_preserves_previous_publication(tmp_path, engineering_cfg, monkeypatch, stop_at):
+    import threading
+    import engineering_data
+
+    inp = tmp_path / 'input'
+    inp.mkdir()
+    source = inp / 'boq.csv'
+    source.write_text('Item,Model,Qty\n1,RTU01,2\n')
+    out = tmp_path / 'out'
+    cfg = dict(engineering_cfg, input_dir=str(inp), output_dir=str(out))
+    run_multiformat(cfg)
+    before = _snapshot(out)
+    source.write_text('Item,Model,Qty\n1,RTU01,9\n')
+    event = threading.Event()
+    if stop_at == 'before':
+        event.set()
+    original_export = engineering_data.Store.export
+
+    def export_then_stop(store, target):
+        original_export(store, target)
+        event.set()
+
+    if stop_at == 'export':
+        monkeypatch.setattr(engineering_data.Store, 'export', export_then_stop)
+    result = run_multiformat(
+        cfg, stop_event=event,
+        progress=lambda *args: event.set() if stop_at == 'progress' else None,
+        log=lambda *args: event.set() if stop_at == 'last_file' else None,
+    )
+    assert result['stopped'] and result['exit_code'] == 1
+    partial = Path(result['partial_dir'])
+    assert partial.parent == out and (partial / 'database' / 'project.db').is_file()
+    saved = {name: data for name, data in _snapshot(out).items() if not name.startswith(partial.name + '/')}
+    assert saved == before
+    assert not list(out.glob('.publish_*'))
+
+
+@pytest.mark.parametrize('extension', ['.dxf', '.dwg'])
+@pytest.mark.parametrize('failure', ['export', 'publish'])
+def test_cad_artifacts_rollback_with_database(tmp_path, engineering_cfg, monkeypatch, extension, failure):
+    import os
+    import ezdxf
+    import convert_single
+    import engineering_data
+
+    inp = tmp_path / 'input'
+    inp.mkdir()
+    source = inp / ('drawing' + extension)
+    doc = ezdxf.new()
+    doc.modelspace().add_text('BEFORE')
+    doc.saveas(source)
+
+    def fake_convert(path, target, *args, **kwargs):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        drawing = ezdxf.readfile(path)
+        drawing.saveas(target)
+        return dict(status='DXF_VALID', doc=drawing)
+
+    monkeypatch.setattr(convert_single, 'convert', fake_convert)
+    out = tmp_path / 'out'
+    cfg = dict(engineering_cfg, input_dir=str(inp), output_dir=str(out))
+    run_multiformat(cfg)
+    before = _snapshot(out)
+    assert any(name.startswith('cad/json/') for name in before)
+    if extension == '.dwg':
+        assert any(name.startswith('cad/dxf/') for name in before)
+    doc.modelspace().add_text('AFTER')
+    doc.saveas(source)
+    original_replace = os.replace
+
+    def fail_export(*args, **kwargs):
+        raise OSError('injected CAD export failure')
+
+    def fail_publish(src, dest):
+        if Path(dest).name == 'project.db' and Path(src).name.startswith('project_'):
+            raise OSError('injected CAD publish failure')
+        return original_replace(src, dest)
+
+    if failure == 'export':
+        monkeypatch.setattr(engineering_data.Store, 'export', fail_export)
+    else:
+        monkeypatch.setattr(os, 'replace', fail_publish)
+    with pytest.raises(OSError, match='injected CAD'):
+        run_multiformat(cfg)
+    assert _snapshot(out) == before
+    assert not list(out.glob('.publish_*'))
+
+
+@pytest.mark.parametrize('invalid_side', ['old', 'new'])
+@pytest.mark.parametrize('content', [b'\xff\xfe\x00\x80', b'Other\nGeneral\n'])
+def test_boq_comparison_rejects_failed_or_non_boq_source(tmp_path, engineering_cfg, invalid_side, content):
+    inp = tmp_path / 'input'
+    inp.mkdir()
+    new = inp / 'new.csv'
+    old = tmp_path / 'old.csv'
+    old.write_text('Item,Model,Qty\n1,RTU01,2\n')
+    new.write_text('Item,Model,Qty\n1,RTU01,3\n')
+    out = tmp_path / 'out'
+    cfg = dict(engineering_cfg, input_dir=str(inp), output_dir=str(out))
+    run_multiformat(cfg, compare=old)
+    before = _snapshot(out)
+    (old if invalid_side == 'old' else new).write_bytes(content)
+    with pytest.raises(ValueError, match='BOQ revision comparison'):
+        run_multiformat(cfg, compare=old)
+    assert _snapshot(out) == before
+    assert not list(out.glob('.publish_*'))
+
+
+def test_cp950_csvs_run_through_pipeline(tmp_path, engineering_cfg):
+    inp = tmp_path / 'input'
+    inp.mkdir()
+    (inp / 'boq.csv').write_text('項次,型號,數量\n1,不斷電,2\n', encoding='cp950')
+    (inp / 'clash.csv').write_text('clash_id,clash_name,object_a,object_b,status\n1,碰撞,A,B,new\n', encoding='cp950')
+    out = tmp_path / 'out'
+    result = run_multiformat(dict(engineering_cfg, input_dir=str(inp), output_dir=str(out)))
+    assert result['ok'] == 2 and not result['failed_files']
+    assert '不斷電' in (out / 'excel/boq_items.csv').read_text(encoding='utf-8-sig')
+    assert '碰撞' in (out / 'navisworks/navis_clashes.csv').read_text(encoding='utf-8-sig')
+
+
+def _cad_setup(tmp_path, engineering_cfg, monkeypatch):
+    """One fake DWG plus a converter whose status and received timeout the test controls."""
+    import ezdxf
+    import convert_single
+
+    state = dict(status='DXF_VALID')
+
+    def fake_convert(path, target, *args, **kwargs):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        doc = ezdxf.new()
+        doc.saveas(target)
+        return dict(status=state['status'], doc=doc)
+
+    monkeypatch.setattr(convert_single, 'convert', fake_convert)
+    inp = tmp_path / 'input'
+    inp.mkdir()
+    (inp / 'a.dwg').write_bytes(b'AC1032')
+    out = tmp_path / 'out'
+    return state, inp, out, dict(engineering_cfg, input_dir=str(inp), output_dir=str(out))
+
+
+def _cad_files(out):
+    return sorted(p.relative_to(out / 'cad').parent.as_posix() for p in (out / 'cad').rglob('a_*'))
+
+
+def test_cad_conversion_uses_configured_timeout(tmp_path, engineering_cfg, monkeypatch):
+    import convert_single
+
+    seen = []
+
+    def fake_run(cmd, timeout, stop_event=None):
+        seen.append(timeout)
+        return -1, b'', b'', 'timeout'
+
+    monkeypatch.setattr(convert_single, 'run_accore', fake_run)
+    inp = tmp_path / 'input'
+    inp.mkdir()
+    (inp / 'a.dwg').write_bytes(b'AC1032')
+    accore = tmp_path / 'accoreconsole.exe'
+    accore.write_bytes(b'')
+    result = run_multiformat(dict(engineering_cfg, input_dir=str(inp), output_dir=str(tmp_path / 'out'),
+                                  accoreconsole=str(accore), timeout_seconds=7))
+    assert seen == [7]
+    assert 'timeout after 7s' in result['failed_files'][0]
+
+
+def test_failed_cad_analysis_publishes_no_dxf(tmp_path, engineering_cfg, monkeypatch):
+    import analyze_dxf
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('injected')
+
+    _, _, out, cfg = _cad_setup(tmp_path, engineering_cfg, monkeypatch)
+    monkeypatch.setattr(analyze_dxf, 'analyze', fail)
+    assert run_multiformat(cfg)['failed'] == 1
+    assert _cad_files(out) == []
+
+
+@pytest.mark.parametrize('cause', ['reconvert_failed', 'source_removed'])
+def test_stale_cad_files_move_aside(tmp_path, engineering_cfg, monkeypatch, cause):
+    state, inp, out, cfg = _cad_setup(tmp_path, engineering_cfg, monkeypatch)
+    run_multiformat(cfg)
+    assert _cad_files(out) == ['dxf', 'json']
+    unrelated = out / 'cad' / 'dxf' / 'mine.dxf'
+    unrelated.write_text('user file')
+    (inp / 'b.csv').write_text('x\n1\n')
+    if cause == 'reconvert_failed':
+        state['status'] = 'DXF_INVALID'
+    else:
+        (inp / 'a.dwg').unlink()
+    run_multiformat(cfg)
+    assert _cad_files(out) == ['stale/dxf', 'stale/json']
+    assert unrelated.read_text() == 'user file'
+
+
+def test_stale_cad_files_restored_when_publish_fails(tmp_path, engineering_cfg, monkeypatch):
+    import os
+
+    _, inp, out, cfg = _cad_setup(tmp_path, engineering_cfg, monkeypatch)
+    run_multiformat(cfg)
+    before = _snapshot(out)
+    (inp / 'a.dwg').unlink()
+    original_replace = os.replace
+
+    def fail_database(src, dest):
+        if Path(dest).name == 'project.db' and Path(src).name.startswith('project_'):
+            raise OSError('injected publish failure')
+        return original_replace(src, dest)
+
+    monkeypatch.setattr(os, 'replace', fail_database)
+    with pytest.raises(OSError, match='injected publish'):
+        run_multiformat(cfg)
+    assert _snapshot(out) == before
+
+
+def test_stop_skips_boq_comparison(tmp_path, engineering_cfg):
+    import threading
+
+    for name in ('new.csv', 'old.csv'):
+        (tmp_path / name).write_text('Item,Model,Qty\n1,RTU01,2\n')
+    event = threading.Event()
+    result = run_multiformat(dict(engineering_cfg, output_dir=str(tmp_path / 'out')), [tmp_path / 'new.csv'],
+                             compare=tmp_path / 'old.csv', stop_event=event, progress=lambda *args: event.set())
+    assert result['stopped'] and result['ok'] == 1
+
+
+def test_unrelated_failure_does_not_block_boq_comparison(tmp_path, engineering_cfg):
+    inp = tmp_path / 'input'
+    inp.mkdir()
+    old = tmp_path / 'old.csv'
+    old.write_text('Item,Model,Qty\n1,RTU01,2\n')
+    (inp / 'new.csv').write_text('Item,Model,Qty\n1,RTU01,3\n')
+    (inp / 'notes.csv').write_bytes(b'\xff\xfe\x00\x80')
+    out = tmp_path / 'out'
+    messages = []
+    result = run_multiformat(dict(engineering_cfg, input_dir=str(inp), output_dir=str(out)), compare=old,
+                             log=lambda level, msg: messages.append((level, msg)))
+    assert result['failed'] == 1 and result['exit_code'] == 1
+    with (out / 'excel/boq_compare.csv').open(encoding='utf-8-sig') as f:
+        assert [r['result'] for r in csv.DictReader(f)] == ['QUANTITY_CHANGED']
+    assert any(level == 'WARN' and 'not compared: notes.csv' in msg for level, msg in messages)
